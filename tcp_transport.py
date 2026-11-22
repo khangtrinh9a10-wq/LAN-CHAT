@@ -1,46 +1,45 @@
-"""Tầng truyền dữ liệu TCP của ứng dụng LAN-CHAT.
+"""Truyền tin TCP cho cả peer gửi và peer nhận."""
 
-Mỗi peer có thể mở TCP Server để chờ kết nối và đồng thời chủ động
-kết nối tới peer khác bằng IP, TCP port lấy từ Peer Registry.
-
-Ngày 1: hỗ trợ TCP Server, TCP Client và TCP Echo để chạy thử.
-Việc nhận nhiều peer đồng thời bằng các luồng sẽ bổ sung ở ngày 3.
-"""
-
-import argparse
 import socket
+import threading
+from typing import Callable
 
 from config import DEFAULT_TCP_PORT, TCP_BIND_IP
-from protocol import build_echo_message, recv_frame, send_frame
+from protocol import recv_frame, send_frame, validate_chat_message
 
 
-def create_tcp_listener(
-    port: int = DEFAULT_TCP_PORT,
-    bind_ip: str = TCP_BIND_IP,
-    backlog: int = 5,
-) -> socket.socket:
-    """Tạo TCP Server: socket() -> bind() -> listen().
-
-    Trả về listening socket để gọi accept().
-    Có thể dùng port=0 khi kiểm thử để hệ điều hành tự chọn cổng trống.
-    """
+def create_tcp_listener(port: int = DEFAULT_TCP_PORT,
+                        bind_ip: str = TCP_BIND_IP, backlog: int = 5) -> socket.socket:
+    """Server: bind và listen trước khi công bố cổng qua UDP."""
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        # Cho phép dùng lại cổng sau khi tắt và chạy lại chương trình.
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server.bind((bind_ip, port))
         server.listen(backlog)
+        server.settimeout(1.0)
         return server
     except OSError:
         server.close()
         raise
 
 
-def connect_to_peer(ip: str, port: int, timeout: float = 5.0) -> socket.socket:
-    """Tạo TCP Client và kết nối tới IP, port của một peer.
+def accept_loop(listener: socket.socket, stop: threading.Event,
+                on_connection: Callable[[socket.socket, tuple], None]) -> None:
+    """Server: nhận từng kết nối và giao socket cho ứng dụng."""
+    while not stop.is_set():
+        try:
+            conn, address = listener.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            if stop.is_set():
+                break
+            raise
+        on_connection(conn, address)
 
-    Chỉ áp dụng timeout cho bước kết nối; sau đó socket hoạt động blocking.
-    """
+
+def connect_to_peer(ip: str, port: int, timeout: float = 5.0) -> socket.socket:
+    """Client: kết nối tới IP và cổng TCP trong registry."""
     conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         conn.settimeout(timeout)
@@ -53,86 +52,31 @@ def connect_to_peer(ip: str, port: int, timeout: float = 5.0) -> socket.socket:
 
 
 def send_message(conn: socket.socket, message: dict) -> None:
-    """Gửi một thông điệp JSON qua TCP bằng Message Framing."""
-    send_frame(conn, message)
+    """Cả hai: kiểm tra CHAT và gửi một frame TCP."""
+    send_frame(conn, validate_chat_message(message))
 
 
-def receive_message(conn: socket.socket) -> dict | None:
-    """Nhận một thông điệp JSON; trả về None nếu peer đã ngắt kết nối."""
-    return recv_frame(conn)
-
-
-def run_echo_server(port: int = DEFAULT_TCP_PORT) -> None:
-    """Chạy TCP Echo Server thử nghiệm, xử lý từng kết nối lần lượt."""
-    with create_tcp_listener(port=port) as server:
-        print(f"[SERVER] Đang lắng nghe TCP tại cổng {port}")
-
-        while True:
-            conn, addr = server.accept()
-            print(f"[SERVER] Peer kết nối từ {addr[0]}:{addr[1]}")
-
-            with conn:
-                try:
-                    while True:
-                        message = receive_message(conn)
-                        if message is None:
-                            break
-
-                        print(f"[NHẬN] {message}")
-                        # Echo: trả lại đúng thông điệp mà peer vừa gửi.
-                        send_message(conn, message)
-                except (OSError, EOFError, ValueError, UnicodeError) as exc:
-                    print(f"[SERVER] Lỗi kết nối hoặc thông điệp: {exc}")
-
-            print(f"[SERVER] Peer {addr[0]} đã ngắt kết nối")
-
-
-def run_echo_client(ip: str, port: int, name: str) -> None:
-    """Kết nối tới TCP Echo Server và gửi nhiều tin nhắn thử nghiệm."""
-    with connect_to_peer(ip, port) as conn:
-        print(f"[CLIENT] Đã kết nối tới {ip}:{port}")
-
-        while True:
-            content = input("Nhập tin nhắn (/quit để thoát): ")
-            if content.strip().lower() == "/quit":
-                break
-            if not content:
-                continue
-
-            message = build_echo_message(name, content)
-            send_message(conn, message)
-
-            reply = receive_message(conn)
-            if reply is None:
-                print("[CLIENT] Server đã đóng kết nối")
-                break
-            print(f"[ECHO] {reply.get('content', reply)}")
-
-
-def main() -> None:
-    """Giao diện dòng lệnh tối giản để tự chạy thử TCP ngày 1."""
-    parser = argparse.ArgumentParser(description="LAN-CHAT: kiểm thử TCP Echo")
-    commands = parser.add_subparsers(dest="mode", required=True)
-
-    server_cmd = commands.add_parser("server", help="Chạy TCP Echo Server")
-    server_cmd.add_argument("--port", type=int, default=DEFAULT_TCP_PORT)
-
-    client_cmd = commands.add_parser("client", help="Chạy TCP Echo Client")
-    client_cmd.add_argument("--ip", required=True, help="IPv4 của máy chạy Server")
-    client_cmd.add_argument("--port", type=int, default=DEFAULT_TCP_PORT)
-    client_cmd.add_argument("--name", default="Khang")
-
-    args = parser.parse_args()
+def receive_loop(conn: socket.socket, stop: threading.Event,
+                 on_message: Callable[[dict], None],
+                 on_close: Callable[[socket.socket], None]) -> None:
+    """Cả hai: đọc các frame, giải mã và báo tin cho ứng dụng."""
     try:
-        if args.mode == "server":
-            run_echo_server(args.port)
-        else:
-            run_echo_client(args.ip, args.port, args.name)
-    except KeyboardInterrupt:
-        print("\n[THOÁT] Đã dừng chương trình")
+        while not stop.is_set():
+            message = recv_frame(conn)
+            if message is None:
+                break
+            on_message(validate_chat_message(message))
     except (OSError, EOFError, ValueError, UnicodeError) as exc:
-        print(f"[LỖI] {exc}")
+        if not stop.is_set():
+            on_message({"type": "ERROR", "content": str(exc)})
+    finally:
+        on_close(conn)
 
 
-if __name__ == "__main__":
-    main()
+def close_connection(conn: socket.socket) -> None:
+    """Cả hai: đóng socket và đánh thức receiver đang chờ recv."""
+    try:
+        conn.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    conn.close()

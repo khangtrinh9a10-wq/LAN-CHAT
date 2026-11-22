@@ -1,0 +1,27 @@
+Những phần kiến thức cần tìm hiểu qua từng ngày:
+
+Day 1:
+- TCP, UDP
+- Địa chỉ IP, port, IPV4 (cơ bản)
+
+Câu hỏi tổng kết: 
+
+- Socket là gì? Một socket được xác định bởi những thông tin nào?
+
+- IP Address và Port khác nhau như thế nào? Tại sao một máy tính có thể chạy nhiều ứng dụng mạng đồng thời?
+
+- Phân biệt TCP Client và TCP Server. Trong kiến trúc P2P, tại sao mỗi peer cần đảm nhiệm cả hai vai trò?
+
+- Phân biệt địa chỉ 127.0.0.1, 0.0.0.0 và địa chỉ IPv4 thực tế trong LAN.
+
+- Tại sao LAN-CHAT cần file config.py? Những thông số nào nên được đưa vào file này?
+
+- Tại sao các peer trên cùng một máy phải sử dụng TCP listening port khác nhau, trong khi các peer trên hai máy khác nhau có thể sử dụng cùng một TCP port?
+
+- UDP boardcast là gì? 
+
+- Tại sao hai máy kết nối cùng Wi-Fi vẫn có thể không nhận được UDP Broadcast của nhau?
+
+- CÂU HỎI TRỌNG TÂM: Hãy thiết kế hệ thống (dùng TCP và UDP) để các client có thể thiết lập kết nối với nhau? Biết rằng ta tạo kết nối TCP để truyền tin giữa 2 client, hãy mô tả quá trình client A gửi 1 gói tin nhắn tới B?
+
+Day 2:
