@@ -12,9 +12,9 @@ Phiên bản này tập trung vào discovery, registry, kết nối TCP và chat
 2. UDP broadcaster gửi HELLO định kỳ 3 giây một lần. UDP listener của các peer khác đọc datagram, kiểm tra cấu trúc rồi lưu tên, địa chỉ IP nguồn, cổng TCP, trạng thái và thời điểm nhận vào Peer Registry.
 3. Nếu một peer im lặng quá 10 giây, registry xóa peer đó và phát sự kiện offline.
 4. Người dùng chạy `/list`, chọn `peer_id` bằng `/chat <peer_id>`. Ứng dụng lấy IP và cổng TCP mới nhất từ registry rồi gọi `connect()`.
-5. TCP stack của hai hệ điều hành thực hiện bắt tay SYN, SYN-ACK, ACK. TCP acceptor ở máy nhận gọi `accept()` và tạo receiver thread cho socket mới.
-6. Tin nhắn được tạo thành JSON, mã hóa UTF-8, thêm header 4 byte độ dài rồi gửi bằng `sendall()`.
-7. Receiver đọc đủ 4 byte header và đúng số byte payload, giải mã JSON, kiểm tra kiểu `CHAT` rồi hiển thị nội dung.
+5. TCP stack của hai hệ điều hành thực hiện bắt tay SYN, SYN-ACK, ACK. Sau `connect()`/`accept()`, A gửi `CHAT_OPEN`; B gắn socket nhận được với A và trả `CHAT_ACCEPT`. Mỗi bên tạo một `ChatSession` cho hai đầu của cùng kết nối TCP.
+6. Mỗi bên khởi động một receiver thread trên session. Tin CHAT được mã hóa JSON UTF-8, thêm header 4 byte độ dài rồi gửi bằng `sendall()` trên cùng socket theo cả hai chiều.
+7. Receiver đọc đủ header và payload, giải mã CHAT rồi hiển thị. `/leave` gửi `CHAT_CLOSE` và đóng session; phía còn lại kết thúc receiver.
 
 ```mermaid
 flowchart TD
@@ -22,11 +22,12 @@ flowchart TD
     B --> C[Nhận HELLO và cập nhật Peer Registry]
     C --> D[Chọn peer từ danh sách]
     D --> E[TCP connect và accept]
-    E --> F[Tạo CHAT message]
-    F --> G[Framing: 4 byte độ dài + JSON UTF-8]
-    G --> H[Gửi bytes bằng sendall]
-    H --> I[Đọc đủ header và payload]
-    I --> J[Giải mã và hiển thị tin]
+    E --> F[CHAT_OPEN và CHAT_ACCEPT]
+    F --> G[Tạo ChatSession ở hai peer]
+    G --> H[Khởi động receiver ở hai đầu]
+    H --> I[Hai chiều: CHAT qua cùng socket]
+    I --> J[Framing 4 byte độ dài và JSON UTF-8]
+    J --> K[Đọc đủ frame, giải mã và hiển thị]
 ```
 
 ## 3. Phân công module
@@ -59,6 +60,8 @@ Mỗi TCP message là một frame: `4 byte unsigned big-endian` ghi số byte pa
 
 TCP là luồng byte nên một lệnh `recv()` không tương ứng một message. `recv_exact()` lặp đến khi nhận đủ header và payload; kết nối đóng giữa frame được xem là lỗi.
 
+Ngoài `CHAT`, TCP dùng các message điều khiển `CHAT_OPEN` (`peer_id` người mở), `CHAT_ACCEPT` (`peer_id` người nhận), `CHAT_REJECT` (`peer_id`, `reason`) và `CHAT_CLOSE` (`peer_id`). Chúng đều dùng cùng định dạng frame. `CHAT_OPEN`/`CHAT_ACCEPT` là bắt tay của ứng dụng để xác định peer trên socket; chúng không thay thế TCP three-way handshake.
+
 ## 5. Mô hình luồng và dữ liệu dùng chung
 
 Mỗi tiến trình là một peer ngang hàng và đảm nhiệm cả vai trò client lẫn server. Luồng chính đọc lệnh, chọn đối tác và gửi tin. UDP broadcaster phát HELLO ngay sau khi khởi động, sau đó chờ 3 giây giữa các lần phát. UDP listener nhận HELLO, cập nhật registry và quét peer quá hạn. TCP acceptor chờ kết nối mới. Mỗi kết nối TCP có một receiver thread riêng, nhờ đó tin đến vẫn được đọc khi luồng chính đang chờ nhập lệnh.
@@ -77,13 +80,23 @@ Mỗi tiến trình là một peer ngang hàng và đảm nhiệm cả vai trò 
 
 `app.py` tạo TCP listening socket trước khi gọi `UDPDiscovery.start()`. Nếu `bind()` hoặc `listen()` thất bại, chương trình không phát HELLO quảng bá một cổng chưa sẵn sàng. `UDPDiscovery.start()` bind UDP socket ngay trong hàm khởi động, vì vậy lỗi chiếm cổng được trả về cho ứng dụng. Sau khi các listener sẵn sàng, các thread nhận và phát mới chạy. Mỗi peer sử dụng một TCP port riêng; cổng UDP là cổng discovery dùng chung.
 
-### 5.2. Vai trò client và server trong chat
+### 5.2. Cơ chế heartbeat qua UDP HELLO
 
-Khi người dùng chọn `/chat <peer_id>`, peer đó đóng vai trò TCP client và gọi `connect()` tới IP, cổng đã lưu trong registry. Peer đích có listener đóng vai trò TCP server và nhận socket qua `accept()`. Sau khi kết nối, cùng một socket TCP cho phép gửi dữ liệu theo cả hai chiều. Phiên bản giao diện hiện tại gửi qua kết nối mà người dùng chủ động chọn; tin từ kết nối đến vẫn được receiver hiển thị. Nếu muốn trả lời qua chính kết nối đến mà không chạy `/chat` ở phía nhận, cần bổ sung cơ chế gắn socket đến với danh tính peer và chọn nó làm kết nối gửi.
+Ứng dụng không định nghĩa gói `HEARTBEAT` riêng. Gói UDP `HELLO` dùng để phát hiện peer ban đầu và đồng thời đóng vai trò heartbeat: mỗi peer phát một gói ngay khi khởi động, sau đó tiếp tục phát mỗi 3 giây. Gói này chứa `peer_id`, tên, cổng TCP và trạng thái `online` hoặc `away`. Khi người dùng đổi trạng thái bằng `/status`, ứng dụng phát thêm một HELLO ngay để các máy khác cập nhật mà không cần chờ chu kỳ kế tiếp.
 
-### 5.3. Đồng bộ và đóng kết nối
+Mỗi lần nhận HELLO hợp lệ, `UDPDiscovery` cập nhật thông tin peer và đặt lại `last_seen` trong `PeerRegistry` bằng `time.monotonic()`. UDP listener quét danh sách sau các lần nhận hoặc sau nhịp chờ socket khoảng 1 giây. Nếu thời gian từ `last_seen` vượt quá 10 giây, peer bị xóa khỏi registry và ứng dụng thông báo `status: offline`. Một vài gói UDP bị mất riêng lẻ không làm peer biến mất ngay; HELLO tiếp theo sẽ gia hạn thời gian hiện diện. Nếu peer phát HELLO trở lại sau khi bị xóa, peer được thêm mới và thông báo online lần nữa.
 
-Một receiver đọc duy nhất trên mỗi socket, tránh hai thread cùng lấy dữ liệu của một frame. Khi `/leave` hoặc `/quit`, ứng dụng gọi `shutdown()` rồi `close()` để đánh thức receiver đang chờ `recv()`. Receiver xóa socket khỏi tập kết nối khi kết thúc. Khi mất kết nối, ứng dụng không dùng lại socket đã đóng; người dùng có thể chọn peer và kết nối lại nếu peer vẫn hiện diện.
+`away` nghĩa là peer vẫn đang chạy và tiếp tục gửi heartbeat; `offline` là kết luận của máy nhận khi HELLO ngừng đến quá thời gian chờ. Cơ chế này chỉ quản lý sự hiện diện trong danh sách peer, không tự đóng một kết nối TCP đang mở.
+
+### 5.3. Vai trò client và server trong chat
+
+Khi người dùng chọn `/chat <peer_id>`, peer đó đóng vai trò TCP client và gọi `connect()` tới IP, cổng đã lưu trong registry. Peer đích nhận socket qua `accept()`. A gửi `CHAT_OPEN` chứa ID của mình; B lưu socket vừa nhận thành `ChatSession` gắn với A và gửi `CHAT_ACCEPT` chứa ID của B. A kiểm tra ID trả về rồi cũng tạo session. Chỉ sau bước này mỗi bên mới khởi động receiver thread, bảo đảm mỗi socket có một nơi đọc duy nhất. Luồng chính của cả A và B gửi qua socket trong session; B có thể trả lời ngay mà không cần `/chat A` để mở kết nối thứ hai.
+
+Phiên bản hiện tại chỉ cho một phòng chat hoạt động trên mỗi peer. Khi đang bận, peer trả `CHAT_REJECT`. Nếu hai peer cùng mở chat cho nhau, chương trình ưu tiên kết nối do peer có ID nhỏ hơn khởi tạo khi cả hai thao tác trùng thời điểm, để tránh giữ hai kết nối cho một phòng.
+
+### 5.4. Đồng bộ và đóng kết nối
+
+Một receiver đọc duy nhất trên mỗi socket, tránh hai thread cùng lấy dữ liệu của một frame. `ChatSession` có `send_lock` để các thao tác gửi không ghi xen bytes của hai frame. Khi `/leave`, ứng dụng gửi `CHAT_CLOSE`, sau đó gọi `shutdown()` và `close()` để đánh thức receiver; `/quit` đóng các session đang mở. Receiver xóa session và socket khỏi danh sách khi kết thúc. Khi mất kết nối, ứng dụng không dùng lại socket đã đóng; người dùng có thể chọn peer và kết nối lại nếu peer vẫn hiện diện.
 
 ## 6. Chạy thử
 
@@ -102,8 +115,8 @@ Trên một máy có thể mở hai terminal với hai cổng TCP khác nhau. N�
 | --- | --- |
 | `/help` | Hiển thị danh sách lệnh có thể sử dụng. |
 | `/list` | Hiển thị các peer đã phát hiện, gồm `peer_id`, tên, IP, cổng TCP và trạng thái. |
-| `/chat <peer_id>` | Chọn peer trong danh sách và mở kết nối TCP đến peer đó để gửi tin. |
-| Văn bản thông thường | Gửi một tin nhắn `CHAT` qua kết nối đang chọn. Nếu chưa chọn peer, ứng dụng báo lỗi. |
+| `/chat <peer_id>` | Mở phòng chat với peer trong danh sách; sau khi được chấp nhận, cả hai bên có thể gửi tin trên cùng kết nối. |
+| Văn bản thông thường | Gửi một tin nhắn `CHAT` qua session hiện tại. Nếu chưa có phòng chat, ứng dụng báo lỗi. |
 | `/leave` | Đóng kết nối của cuộc chat đang chọn. Ứng dụng vẫn chạy và tiếp tục phát hiện peer qua UDP. |
 | `/status online` | Đặt trạng thái của chính mình là `online` và phát ngay HELLO để các peer khác cập nhật. |
 | `/status away` | Đặt trạng thái của chính mình là `away` (vắng mặt nhưng vẫn chạy) và phát ngay HELLO. |
@@ -121,7 +134,7 @@ Có thể thử riêng định dạng UDP bằng `python udp_broadcast_demo.py l
 
 Với một socket giả lập trả về tối đa hai byte trong mỗi lần `recv()`, `recv_frame()` ghép đúng frame chứa tiếng Việt và emoji. Khi dữ liệu dừng giữa header hoặc payload, hàm báo `EOFError`; khi socket đóng giữa hai frame, hàm trả `None`. Các trường hợp này kiểm tra trực tiếp logic phân định message mà không phụ thuộc vào việc hệ điều hành chia luồng TCP thành bao nhiêu phần.
 
-Đã thử kết nối TCP thật qua `127.0.0.1` trong môi trường thực thi hiện tại. Bước `connect()` bị Windows từ chối với `WinError 10013`, nên **chưa xác nhận được** luồng `connect()` → `accept()` → gửi/nhận giữa hai socket thật ở môi trường này. Cần chạy demo trên máy của nhóm và trên ít nhất hai máy cùng LAN. Ảnh Wireshark cho UDP broadcast và SYN, SYN-ACK, ACK cũng cần được bổ sung vào bản báo cáo nộp.
+Kiểm thử `test_private_chat.py` bằng socket giả lập đã xác nhận A và B gửi tin qua hai đầu của cùng kết nối, `/leave` đóng phiên ở cả hai bên, peer đang bận từ chối phòng thứ hai và hai lần `/chat` đồng thời chỉ giữ một kết nối. Kiểm thử TCP thật trên `127.0.0.1` cũng đã xác nhận `connect()`/`accept()`, gửi CHAT hai chiều và đóng phòng. Bài thử localhost thay thế UDP discovery bằng registry được nạp trước để tập trung kiểm tra TCP; **chưa kiểm thử tích hợp trên hai máy LAN**. Ảnh Wireshark cho UDP broadcast và SYN, SYN-ACK, ACK vẫn cần bổ sung vào bản báo cáo nộp.
 
 | Tình huống cần chạy khi demo | Kết quả mong đợi |
 | --- | --- |
@@ -134,6 +147,6 @@ Với một socket giả lập trả về tối đa hai byte trong mỗi lần `
 
 ## 8. Giới hạn và hướng phát triển
 
-Giao diện hiện dùng `input()` nên chưa giữ nguyên nội dung đang gõ khi tin đến. Peer ID là UUID tạo lúc chạy nên thay đổi mỗi lần khởi động. Kết nối TCP đến được nhận và tin của nó được hiển thị, nhưng giao diện chưa chọn chính socket đến đó để gửi trả lời. Tin từ peer khác chưa có lịch sử hoặc bộ đếm chưa đọc. Phiên bản hiện tại không có xác thực danh tính hay mã hóa nội dung; chỉ nên dùng trong LAN thử nghiệm tin cậy.
+Giao diện hiện dùng `input()` nên chưa giữ nguyên nội dung đang gõ khi tin đến. Peer ID là UUID tạo lúc chạy nên thay đổi mỗi lần khởi động. Mỗi peer chỉ có một phòng hoạt động; chưa có lịch sử hoặc bộ đếm tin chưa đọc. `peer_id` trong `CHAT_OPEN` chưa được xác thực bằng chứng thực mật mã, và nội dung TCP chưa được mã hóa; chỉ nên dùng trong LAN thử nghiệm tin cậy.
 
 Gửi tệp cần định nghĩa thêm thông điệp metadata, kích thước file và cách truyền bytes mà không nhầm với frame CHAT; cần thread gửi riêng, tiến độ, thư mục `downloads/` và xóa tệp nhận dở khi truyền bị ngắt. Để đạt đầy đủ yêu cầu đồ án, nhóm cần bổ sung các chức năng đó cùng giao diện nhập liệu không gián đoạn, kiểm thử trên hai máy và ảnh Wireshark. Bản báo cáo này mô tả phần đã triển khai và các bước kiểm chứng còn phải thực hiện trước khi nộp.

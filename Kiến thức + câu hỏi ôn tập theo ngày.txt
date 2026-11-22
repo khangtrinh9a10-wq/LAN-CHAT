@@ -18,7 +18,7 @@ Câu hỏi tổng kết:
 
 - Tại sao các peer trên cùng một máy phải sử dụng TCP listening port khác nhau, trong khi các peer trên hai máy khác nhau có thể sử dụng cùng một TCP port?
 
-- UDP boardcast là gì? 
+- UDP boardcast là gì?
 
 - Tại sao hai máy kết nối cùng Wi-Fi vẫn có thể không nhận được UDP Broadcast của nhau?
 

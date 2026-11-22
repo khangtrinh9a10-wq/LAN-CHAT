@@ -6,6 +6,12 @@ import struct
 
 from config import BUFFER_SIZE, MAX_FRAME_SIZE
 
+TYPE_CHAT = "CHAT"
+TYPE_CHAT_OPEN = "CHAT_OPEN"
+TYPE_CHAT_ACCEPT = "CHAT_ACCEPT"
+TYPE_CHAT_REJECT = "CHAT_REJECT"
+TYPE_CHAT_CLOSE = "CHAT_CLOSE"
+
 
 def build_hello_message(peer_id: str, name: str, tcp_port: int,
                         status: str = "online") -> dict:
@@ -48,18 +54,43 @@ def decode_discovery_hello(data: bytes) -> dict | None:
 
 def build_chat_message(sender_id: str, content: str) -> dict:
     """Client: tạo message CHAT từ người gửi và nội dung văn bản."""
-    return validate_chat_message({"type": "CHAT", "sender_id": sender_id,
+    return validate_chat_message({"type": TYPE_CHAT, "sender_id": sender_id,
                                   "content": content})
+
+
+def build_chat_control(message_type: str, peer_id: str, reason: str = "") -> dict:
+    """Cả hai: tạo CHAT_OPEN, CHAT_ACCEPT, CHAT_REJECT hoặc CHAT_CLOSE."""
+    message = {"type": message_type, "peer_id": peer_id}
+    if message_type == TYPE_CHAT_REJECT:
+        message["reason"] = reason
+    return validate_tcp_message(message)
 
 
 def validate_chat_message(message: dict) -> dict:
     """Cả hai: kiểm tra cấu trúc message CHAT trước khi gửi hoặc hiển thị."""
-    if not isinstance(message, dict) or message.get("type") != "CHAT":
+    if not isinstance(message, dict) or message.get("type") != TYPE_CHAT:
         raise ValueError("Thông điệp TCP phải có type CHAT")
     if not isinstance(message.get("sender_id"), str) or not message["sender_id"]:
         raise ValueError("sender_id phải là chuỗi không rỗng")
     if not isinstance(message.get("content"), str):
         raise ValueError("content phải là chuỗi")
+    return message
+
+
+def validate_tcp_message(message: dict) -> dict:
+    """Cả hai: kiểm tra message CHAT hoặc message điều khiển phiên."""
+    if not isinstance(message, dict):
+        raise ValueError("Thông điệp TCP phải là JSON object")
+    message_type = message.get("type")
+    if message_type == TYPE_CHAT:
+        return validate_chat_message(message)
+    if message_type not in (TYPE_CHAT_OPEN, TYPE_CHAT_ACCEPT,
+                            TYPE_CHAT_REJECT, TYPE_CHAT_CLOSE):
+        raise ValueError("Loại thông điệp TCP không hợp lệ")
+    if not isinstance(message.get("peer_id"), str) or not message["peer_id"]:
+        raise ValueError("peer_id phải là chuỗi không rỗng")
+    if message_type == TYPE_CHAT_REJECT and not isinstance(message.get("reason"), str):
+        raise ValueError("CHAT_REJECT cần reason dạng chuỗi")
     return message
 
 
