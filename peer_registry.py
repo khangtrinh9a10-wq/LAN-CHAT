@@ -37,9 +37,16 @@ class PeerRegistry:
         return sorted(peers, key=lambda peer: (peer["name"].lower(), peer["peer_id"]))
 
     def remove_expired_peers(self, timeout: float = PEER_TIMEOUT) -> list[dict]:
-        """Server: xóa peer im lặng quá thời gian quy định."""
         now = time.monotonic()
         with self._lock:
-            expired = [peer_id for peer_id, peer in self._peers.items()
-                       if now - peer["last_seen"] > timeout]
-            return [self._peers.pop(peer_id) for peer_id in expired]
+            expired_ids = [
+                pid
+                for pid, info in self._peers.items()
+                if (now - info["last_seen"]) > timeout
+            ]
+            expired_peers = []
+            for pid in expired_ids:
+                peer = self._peers.pop(pid)
+                peer["status"] = "offline"
+                expired_peers.append(peer)
+            return expired_peers

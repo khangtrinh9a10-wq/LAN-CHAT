@@ -4,7 +4,7 @@ from collections import deque
 import queue
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 import uuid
 
 from protocol import validate_chat_message
@@ -22,8 +22,10 @@ class ChatManager:
         self_peer_id: str,
         self_name: str,
         event_queue: queue.Queue | None = None,
+        ui_queue: queue.Queue | None = None,
+        tcp_sender: Callable[[dict], None] | Callable[[str, dict], None] | None = None,
     ) -> None:
-        """Khởi tạo ChatManager với ID và tên của người dùng cục bộ."""
+        """Khởi tạo ChatManager với ID, tên của peer cục bộ và hàng đợi sự kiện UI."""
         if not isinstance(self_peer_id, str) or not self_peer_id:
             raise ValueError("self_peer_id phải là chuỗi không rỗng")
         if not isinstance(self_name, str) or not self_name:
@@ -31,7 +33,8 @@ class ChatManager:
 
         self.self_peer_id = self_peer_id
         self.self_name = self_name
-        self._event_queue: queue.Queue | None = event_queue
+        self._event_queue: queue.Queue | None = ui_queue if ui_queue is not None else event_queue
+        self._tcp_sender = tcp_sender
 
         # Trạng thái tin nhắn và hội thoại
         self._histories: dict[str, list[dict]] = {}
@@ -53,6 +56,17 @@ class ChatManager:
     @event_queue.setter
     def event_queue(self, q: queue.Queue | None) -> None:
         """Gán hoặc thay đổi queue sự kiện."""
+        with self._lock:
+            self._event_queue = q
+
+    @property
+    def ui_queue(self) -> queue.Queue | None:
+        """Alias truy cập hàng đợi giao diện (tương đương event_queue)."""
+        return self._event_queue
+
+    @ui_queue.setter
+    def ui_queue(self, q: queue.Queue | None) -> None:
+        """Gán hàng đợi giao diện UI."""
         with self._lock:
             self._event_queue = q
 
@@ -118,7 +132,7 @@ class ChatManager:
         
         - Kiểm tra content không rỗng.
         - Đóng gói chuẩn tương thích protocol.validate_chat_message.
-        - Lưu vào lịch sử với is_self=True, ghi nhận msg_id và đẩy event NEW_MESSAGE.
+        - Lưu vào lịch sử với is_self=True, is_me=True, ghi nhận msg_id và đẩy event NEW_MESSAGE.
         """
         if not isinstance(conversation_id, str) or not conversation_id.strip():
             raise ValueError("conversation_id phải là chuỗi không rỗng")
@@ -143,7 +157,7 @@ class ChatManager:
         # Đảm bảo tương thích hoàn toàn với protocol.validate_chat_message
         validate_chat_message(packet)
 
-        # Bản ghi chuẩn lưu vào lịch sử hội thoại
+        # Bản ghi chuẩn lưu vào lịch sử hội thoại (hỗ trợ cả is_self và is_me)
         record: dict[str, Any] = {
             "msg_id": msg_id,
             "conversation_id": conversation_id,
@@ -152,6 +166,7 @@ class ChatManager:
             "content": content,
             "timestamp": timestamp,
             "is_self": True,
+            "is_me": True,
             "kind": "text",
         }
 
@@ -167,6 +182,54 @@ class ChatManager:
                 "is_active": is_active,
             })
 
+        return packet
+
+    def prepare_file_message(
+        self,
+        conversation_id: str,
+        file_name: str,
+        file_size: int,
+        is_group: bool = False,
+    ) -> dict:
+        """Chuẩn bị và lưu tin nhắn thông báo tệp tin (kind='file').
+        
+        Trả về gói tin CHAT tương thích protocol để gửi thông báo tệp qua TCP.
+        """
+        if not isinstance(file_name, str) or not file_name.strip():
+            raise ValueError("file_name phải là chuỗi không rỗng")
+        if not isinstance(file_size, int) or file_size < 0:
+            raise ValueError("file_size phải là số nguyên không âm")
+
+        content = f"[Tệp tin] {file_name} ({file_size:,} bytes)"
+        packet = self.prepare_outgoing_message(conversation_id, content, is_group=is_group)
+        packet["kind"] = "file"
+        packet["file_name"] = file_name
+        packet["file_size"] = file_size
+
+        with self._lock:
+            hist = self._histories.get(conversation_id, [])
+            if hist:
+                hist[-1]["kind"] = "file"
+                hist[-1]["file_name"] = file_name
+                hist[-1]["file_size"] = file_size
+
+        return packet
+
+    def send_message(
+        self,
+        conversation_id: str,
+        content: str,
+        is_group: bool = False,
+        send_callback: Callable[[dict], None] | Callable[[str, dict], None] | None = None,
+    ) -> dict:
+        """Gửi tin nhắn: đóng gói, lưu lịch sử và gọi callback gửi TCP nếu có."""
+        packet = self.prepare_outgoing_message(conversation_id, content, is_group=is_group)
+        callback = send_callback or self._tcp_sender
+        if callback is not None:
+            try:
+                callback(packet)
+            except TypeError:
+                callback(conversation_id, packet)
         return packet
 
     def on_message_received(
@@ -214,6 +277,7 @@ class ChatManager:
             "content": validated["content"],
             "timestamp": timestamp,
             "is_self": False,
+            "is_me": False,
             "kind": kind,
         }
 
@@ -273,6 +337,7 @@ class ChatManager:
             "content": text,
             "timestamp": timestamp,
             "is_self": False,
+            "is_me": False,
             "kind": "system",
         }
 
@@ -289,6 +354,21 @@ class ChatManager:
                 })
 
         return dict(record)
+
+    def on_peer_disconnected(self, peer_id: str, reason: str = "Peer đã ngắt kết nối.") -> dict:
+        """Xử lý khi một peer bị ngắt kết nối hoặc timeout offline.
+        
+        Lưu thông báo hệ thống vào lịch sử và phát sự kiện PEER_DISCONNECTED lên UI queue.
+        """
+        record = self.add_system_notice(peer_id, reason)
+        self._push_event({
+            "event": "PEER_DISCONNECTED",
+            "peer_id": peer_id,
+            "conversation_id": peer_id,
+            "reason": reason,
+            "message": dict(record),
+        })
+        return record
 
     def get_history(self, conversation_id: str) -> list[dict]:
         """Trả về bản sao danh sách tin nhắn của một hội thoại để UI đọc an toàn."""
@@ -338,11 +418,18 @@ if __name__ == "__main__":
     mgr = ChatManager(self_peer_id="peer_local", self_name="LocalUser", event_queue=event_q)
 
     # -------------------------------------------------------------------------
-    # Test 1: Gửi tin nhắn (prepare_outgoing_message) cho 1-1 và Group
+    # Test 1: Gửi tin nhắn (prepare_outgoing_message / send_message) cho 1-1 và Group
     # -------------------------------------------------------------------------
     drain_queue(event_q)
-    # Gửi tin 1-1
-    packet = mgr.prepare_outgoing_message("peer_remote", "Xin chào bạn!")
+    # Gửi tin 1-1 qua send_message kèm callback
+    callback_payloads: list[dict] = []
+    packet = mgr.send_message(
+        "peer_remote",
+        "Xin chào bạn!",
+        send_callback=lambda p: callback_payloads.append(p),
+    )
+    assert len(callback_payloads) == 1
+    assert callback_payloads[0] == packet
     assert packet["type"] == "CHAT"
     assert packet["sender_id"] == "peer_local"
     assert packet["sender_name"] == "LocalUser"
@@ -351,11 +438,12 @@ if __name__ == "__main__":
     assert "timestamp" in packet
     assert "group_id" not in packet
 
-    # Kiểm tra lịch sử nội bộ
+    # Kiểm tra lịch sử nội bộ (cả is_self và is_me đều True)
     history = mgr.get_history("peer_remote")
     assert len(history) == 1
     assert history[0]["content"] == "Xin chào bạn!"
     assert history[0]["is_self"] is True
+    assert history[0]["is_me"] is True
     assert history[0]["kind"] == "text"
 
     # Kiểm tra event đẩy vào queue
@@ -396,6 +484,7 @@ if __name__ == "__main__":
     res = mgr.on_message_received(recv_packet, source_peer_id="peer_alice")
     assert res is not None
     assert res["is_self"] is False
+    assert res["is_me"] is False
     assert res["conversation_id"] == "peer_alice"
     assert res["content"] == "Chào LocalUser!"
 
@@ -493,7 +582,7 @@ if __name__ == "__main__":
     assert mgr.on_message_received(self_dup_packet) is None
 
     # -------------------------------------------------------------------------
-    # Test 6: Tin nhắn hệ thống (add_system_notice)
+    # Test 6: Tin nhắn hệ thống (add_system_notice & on_peer_disconnected)
     # -------------------------------------------------------------------------
     drain_queue(event_q)
     # Chưa active peer_dave: thêm thông báo hệ thống không đẩy event SYSTEM_NOTICE
@@ -515,6 +604,14 @@ if __name__ == "__main__":
     assert events[0]["event"] == "SYSTEM_NOTICE"
     assert events[0]["conversation_id"] == "peer_dave"
     assert events[0]["content"] == "Peer Dave đã kết nối lại."
+
+    # Test on_peer_disconnected đẩy PEER_DISCONNECTED lên UI queue
+    drain_queue(event_q)
+    mgr.leave_conversation()
+    disc_notice = mgr.on_peer_disconnected("peer_dave", "Timeout 10s")
+    assert disc_notice["kind"] == "system"
+    disc_events = drain_queue(event_q)
+    assert any(e["event"] == "PEER_DISCONNECTED" and e["peer_id"] == "peer_dave" for e in disc_events)
 
     # -------------------------------------------------------------------------
     # Test 7: An toàn bản sao đa luồng (Thread-safety & Immutability of copies)
