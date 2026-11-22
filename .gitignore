@@ -1,0 +1,74 @@
+# ==========================================
+# Python Caches & Bytecode
+# ==========================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# ==========================================
+# Virtual Environments
+# ==========================================
+venv/
+.venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+
+# ==========================================
+# IDEs & Code Editors
+# ==========================================
+# Visual Studio
+.vs/
+
+# Visual Studio Code
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+*.code-workspace
+
+# PyCharm / JetBrains
+.idea/
+
+# ==========================================
+# OS Generated Files
+# ==========================================
+# Windows
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+*.stackdump
+[Dd]esktop.ini
+$RECYCLE.BIN/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# ==========================================
+# Logs, Temp Files & Runtime Data
+# ==========================================
+*.log
+*.tmp
+*.temp
+temp/
+tmp/
+
+# ==========================================
+# App-specific (LAN Chat / File Transfer)
+# ==========================================
+# Tránh push file nhận được khi test gửi file qua socket
+downloads/
+received/
+received_files/
+
+# Environment variables & local secrets
+.env
+.env.*
+!.env.example
