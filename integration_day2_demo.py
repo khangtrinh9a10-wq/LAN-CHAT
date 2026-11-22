@@ -36,27 +36,60 @@ from chat_manager import ChatManager
 class PeerConnection:
     """Đại diện cho kết nối TCP hai chiều (Full-Duplex) với một Peer cụ thể.
     
-    Giải pháp chống Frame Interleaving:
+    Quản lý Hàng đợi gửi (TX Queue) bất đồng bộ và chống Frame Interleaving:
     - Chiều NHẬN (RX): Luồng nhận độc lập (receive_loop) đọc liên tục qua recv_frame().
-    - Chiều GỬI (TX): Toàn bộ thao tác gửi (tin nhắn text, thông báo file, chunk file)
-      phải đi qua send_frame_atomic() được bảo vệ bởi self.send_lock.
-    - Nhờ đó, việc gửi file ở worker thread chạy nền không bao giờ làm đan xen byte
-      hoặc làm hỏng frame tin nhắn chat của người dùng gửi đồng thời.
+    - Chiều GỬI (TX): Hàng đợi tx_queue (queue.Queue) đảm bảo gửi Non-blocking O(1).
+      Một worker thread _sender_loop chuyên trách rút từng frame và gọi send_frame().
+      Áp dụng nguyên lý Single-Writer đảm bảo các frame gửi đi luôn nguyên khối,
+      không bị đan xen byte kể cả khi gửi song song File Chunks và Chat.
     """
 
     def __init__(self, peer_id: str, sock: socket.socket) -> None:
         self.peer_id = peer_id
         self.sock = sock
-        # Lock chuyên biệt bảo vệ chiều GỬI (TX)
         self.send_lock = threading.Lock()
+        self.tx_queue: queue.Queue = queue.Queue()
+        self.stop_event = threading.Event()
+        self._sender_thread = threading.Thread(
+            target=self._sender_loop,
+            daemon=True,
+            name=f"TCP-TX-{peer_id}",
+        )
+        self._sender_thread.start()
+
+    def send_async(self, packet: dict) -> None:
+        """Đẩy frame vào hàng đợi gửi TX (Non-blocking O(1)), UI không bao giờ bị đơ."""
+        if self.stop_event.is_set():
+            raise OSError("Kết nối TCP đã đóng")
+        self.tx_queue.put(packet)
 
     def send_frame_atomic(self, packet: dict) -> None:
-        """Gửi nguyên khối một frame TCP, đảm bảo tính nguyên tử (Atomicity)."""
+        """Gửi nguyên khối một frame TCP có khóa bảo vệ (Đồng bộ)."""
         with self.send_lock:
             send_frame(self.sock, packet)
 
+    def _sender_loop(self) -> None:
+        """Worker thread chuyên trách rút gói tin trong tx_queue để gửi tuần tự."""
+        while not self.stop_event.is_set():
+            try:
+                packet = self.tx_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if packet is None:
+                break
+            with self.send_lock:
+                try:
+                    send_frame(self.sock, packet)
+                except OSError:
+                    break
+
     def close(self) -> None:
-        """Đóng an toàn kết nối TCP hai chiều."""
+        """Đóng an toàn kết nối TCP hai chiều và dừng luồng gửi."""
+        self.stop_event.set()
+        try:
+            self.tx_queue.put_nowait(None)
+        except Exception:
+            pass
         with self.send_lock:
             try:
                 self.sock.shutdown(socket.SHUT_RDWR)
@@ -306,21 +339,21 @@ class IntegrationPeerNode:
                 pass
 
     def send_chat_message(self, conversation_id: str, content: str) -> dict:
-        """Gửi tin nhắn chat thông qua kênh TX có send_lock bảo vệ."""
+        """Gửi tin nhắn chat thông qua TX Queue bất đồng bộ (Non-blocking)."""
         # 1. ChatManager chuẩn bị gói tin và lưu vào lịch sử cục bộ
         packet = self.chat_manager.prepare_outgoing_message(conversation_id, content)
 
         # 2. Lấy đối tượng PeerConnection tương ứng
         conn = self._get_or_create_connection(conversation_id)
 
-        # 3. Gửi frame qua send_frame_atomic có khóa send_lock bảo vệ
-        conn.send_frame_atomic(packet)
+        # 3. Đẩy vào TX Queue của kết nối, worker thread sẽ gửi tuần tự
+        conn.send_async(packet)
         return packet
 
     def send_custom_frame(self, conversation_id: str, frame_data: dict) -> None:
-        """Gửi frame dữ liệu tùy biến (ví dụ: File Chunk) qua kênh TX có send_lock bảo vệ."""
+        """Gửi frame dữ liệu tùy biến (ví dụ: File Chunk) qua TX Queue bất đồng bộ."""
         conn = self._get_or_create_connection(conversation_id)
-        conn.send_frame_atomic(frame_data)
+        conn.send_async(frame_data)
 
 
 # =============================================================================
