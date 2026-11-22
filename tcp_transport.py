@@ -2,10 +2,36 @@
 
 import socket
 import threading
+from dataclasses import dataclass, field
 from typing import Callable
 
 from config import DEFAULT_TCP_PORT, TCP_BIND_IP
-from protocol import recv_frame, send_frame, validate_chat_message
+from protocol import (TYPE_CHAT_CLOSE, recv_frame, send_frame,
+                      validate_tcp_message)
+
+
+@dataclass(eq=False)
+class ChatSession:
+    """Cả hai: giữ peer và một socket TCP dùng để gửi, nhận hai chiều."""
+
+    peer_id: str
+    conn: socket.socket
+    direction: str
+    send_lock: threading.Lock = field(default_factory=threading.Lock)
+    closed: threading.Event = field(default_factory=threading.Event)
+
+    def send(self, message: dict) -> None:
+        """Cả hai: gửi trọn một frame, tránh nhiều luồng ghi xen nhau."""
+        with self.send_lock:
+            if self.closed.is_set():
+                raise OSError("Phiên chat đã đóng")
+            send_message(self.conn, message)
+
+    def close(self) -> None:
+        """Cả hai: đóng phiên và đánh thức luồng nhận đang chờ."""
+        if not self.closed.is_set():
+            self.closed.set()
+            close_connection(self.conn)
 
 
 def create_tcp_listener(port: int = DEFAULT_TCP_PORT,
@@ -52,25 +78,36 @@ def connect_to_peer(ip: str, port: int, timeout: float = 5.0) -> socket.socket:
 
 
 def send_message(conn: socket.socket, message: dict) -> None:
-    """Cả hai: kiểm tra CHAT và gửi một frame TCP."""
-    send_frame(conn, validate_chat_message(message))
+    """Cả hai: kiểm tra message rồi gửi một frame TCP."""
+    send_frame(conn, validate_tcp_message(message))
 
 
-def receive_loop(conn: socket.socket, stop: threading.Event,
-                 on_message: Callable[[dict], None],
-                 on_close: Callable[[socket.socket], None]) -> None:
-    """Cả hai: đọc các frame, giải mã và báo tin cho ứng dụng."""
+def receive_loop(session: ChatSession, stop: threading.Event,
+                 on_message: Callable[[ChatSession, dict], None],
+                 on_close: Callable[[ChatSession], None]) -> None:
+    """Cả hai: một luồng đọc frame cho mỗi phiên chat đã bắt tay."""
     try:
-        while not stop.is_set():
-            message = recv_frame(conn)
+        while not stop.is_set() and not session.closed.is_set():
+            message = recv_frame(session.conn)
             if message is None:
                 break
-            on_message(validate_chat_message(message))
+            message = validate_tcp_message(message)
+            if message["type"] == TYPE_CHAT_CLOSE:
+                if message["peer_id"] != session.peer_id:
+                    raise ValueError("CHAT_CLOSE không khớp peer")
+            elif message["type"] == "CHAT":
+                if message["sender_id"] != session.peer_id:
+                    raise ValueError("CHAT không khớp peer")
+            else:
+                raise ValueError("Thông điệp bắt tay xuất hiện sau khi mở chat")
+            on_message(session, message)
+            if message["type"] == TYPE_CHAT_CLOSE:
+                break
     except (OSError, EOFError, ValueError, UnicodeError) as exc:
-        if not stop.is_set():
-            on_message({"type": "ERROR", "content": str(exc)})
+        if not stop.is_set() and not session.closed.is_set():
+            on_message(session, {"type": "ERROR", "content": str(exc)})
     finally:
-        on_close(conn)
+        on_close(session)
 
 
 def close_connection(conn: socket.socket) -> None:
