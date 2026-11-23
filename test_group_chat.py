@@ -1,0 +1,134 @@
+"""Kiểm thử nhóm ba peer, fan-out và lock trên các kết nối giả lập."""
+
+import threading
+import unittest
+from unittest.mock import patch
+
+from app import ChatApp
+from test_private_chat import socket_pair, wait_until
+
+
+class GroupChatTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.an = ChatApp("An", 6101)
+        self.binh = ChatApp("Bình", 6102)
+        self.chi = ChatApp("Chi", 6103)
+        for owner in (self.an, self.binh, self.chi):
+            for peer in (self.an, self.binh, self.chi):
+                if owner is not peer:
+                    owner.registry.upsert_peer(peer.peer_id, peer.name,
+                                               "127.0.0.1", peer.port)
+
+    def tearDown(self) -> None:
+        for app in (self.an, self.binh, self.chi):
+            app.stop()
+
+    def _create_group(self) -> str:
+        def connect(ip, port):
+            left, right = socket_pair()
+            member = self.binh if port == self.binh.port else self.chi
+            member._on_connection(right, ("127.0.0.1", self.an.port))
+            return left
+
+        with patch("group_chat.connect_to_peer", side_effect=connect):
+            group_id = self.an.create_group("Đồ án", [self.binh.peer_id,
+                                                       self.chi.peer_id])
+        wait_until(lambda: self.binh.group_manager.get_room(group_id) is not None
+                   and self.chi.group_manager.get_room(group_id) is not None)
+        wait_until(lambda: len(self.an.group_manager.get_room(group_id).snapshot()["members"]) == 3
+                   and len(self.binh.group_manager.get_room(group_id).snapshot()["members"]) == 3
+                   and len(self.chi.group_manager.get_room(group_id).snapshot()["members"]) == 3)
+        return group_id
+
+    def test_three_peers_chat_and_leave(self) -> None:
+        group_id = self._create_group()
+        self.binh.open_group("ĐỒ ÁN")
+        self.chi.open_group(group_id)
+        self.an.send_group_chat("Chào cả nhóm!")
+        wait_until(lambda: len(self.binh.group_manager.get_room(group_id).snapshot()["history"]) == 1
+                   and len(self.chi.group_manager.get_room(group_id).snapshot()["history"]) == 1)
+
+        errors = []
+        def send(app, text):
+            try:
+                app.send_group_chat(text)
+            except Exception as exc:
+                errors.append(exc)
+        first = threading.Thread(target=send, args=(self.binh, "Mình làm UDP"))
+        second = threading.Thread(target=send, args=(self.chi, "Mình làm giao diện"))
+        first.start(); second.start(); first.join(2); second.join(2)
+        self.assertEqual(errors, [])
+        wait_until(lambda: all(len(app.group_manager.get_room(group_id).snapshot()["history"]) == 3
+                               for app in (self.an, self.binh, self.chi)))
+        for app in (self.an, self.binh, self.chi):
+            history = app.group_manager.get_room(group_id).snapshot()["history"]
+            self.assertEqual({item["content"] for item in history},
+                             {"Chào cả nhóm!", "Mình làm UDP", "Mình làm giao diện"})
+
+        self.binh.leave_group("đồ án")
+        wait_until(lambda: len(self.an.group_manager.get_room(group_id).snapshot()["members"]) == 2
+                   and len(self.chi.group_manager.get_room(group_id).snapshot()["members"]) == 2)
+        self.an.leave_group(group_id)
+        wait_until(lambda: self.chi.group_manager.get_room(group_id) is None)
+
+    def test_group_name_must_be_unique(self) -> None:
+        rooms = [{"group_id": "id-1", "name": "Socket"},
+                 {"group_id": "id-2", "name": "Socket"}]
+        with patch.object(self.an.group_manager, "list_rooms", return_value=rooms):
+            with self.assertRaisesRegex(ValueError, "nhiều phòng cùng tên"):
+                self.an.resolve_group_id("Socket")
+
+    def test_group_name_not_found_suggests_list(self) -> None:
+        with self.assertRaisesRegex(ValueError, "/group list"):
+            self.an.resolve_group_id("Socket")
+
+    def test_group_unread_and_history(self) -> None:
+        group_id = self._create_group()
+        self.an.send_group_chat("Tin thứ nhất")
+        self.an.send_group_chat("Tin thứ hai")
+        wait_until(lambda: self.binh.get_group_unread_count(group_id) == 2
+                   and self.chi.get_group_unread_count(group_id) == 2)
+        self.assertEqual(self.chi.get_group_unread_count(group_id), 2)
+        name, history = self.binh.get_group_history("Đồ án")
+        self.assertEqual(name, "Đồ án")
+        self.assertEqual([message["content"] for message in history],
+                         ["Tin thứ nhất", "Tin thứ hai"])
+        self.assertEqual(self.binh.get_group_unread_count(group_id), 2)
+        self.binh.open_group(group_id)
+        self.assertEqual(self.binh.get_group_unread_count(group_id), 0)
+        self.assertEqual(self.chi.get_group_unread_count(group_id), 2)
+        self.an.send_group_chat("Tin khi Bình đang mở nhóm")
+        wait_until(lambda: len(self.binh.get_group_history()[1]) == 3)
+        self.assertEqual(self.binh.get_group_unread_count(group_id), 0)
+        self.binh.back_group()
+        self.an.send_group_chat("Tin sau khi Bình về sảnh")
+        wait_until(lambda: self.binh.get_group_unread_count(group_id) == 1)
+        self.binh.leave_group(group_id)
+        archived_name, archived_history = self.binh.get_group_history(group_id)
+        self.assertEqual(archived_name, "Đồ án")
+        self.assertEqual(len(archived_history), 4)
+
+    def test_private_chat_survives_group_chat(self) -> None:
+        left, right = socket_pair()
+        def connect_private(ip, port):
+            self.binh._on_connection(right, ("127.0.0.1", self.an.port))
+            return left
+        with patch("app.connect_to_peer", side_effect=connect_private):
+            self.an.select_peer(self.binh.peer_id)
+        private_session = self.an._sessions[self.binh.peer_id]
+        group_id = self._create_group()
+        self.an.send_group_chat("Tin nhóm")
+        self.assertIs(self.an._sessions[self.binh.peer_id], private_session)
+        self.assertFalse(private_session.closed.is_set())
+        self.binh.send_chat("Tin riêng khi An đang xem nhóm")
+        wait_until(lambda: self.an.chat_manager.get_unread_count(self.binh.peer_id) == 1)
+        self.an.back_group()
+        self.assertEqual(self.an.chat_manager.get_unread_count(self.binh.peer_id), 0)
+        self.an.send_chat("Tin riêng")
+        wait_until(lambda: len(self.binh.chat_manager.get_history(self.an.peer_id)) == 2)
+        self.assertEqual(self.binh.chat_manager.get_history(self.an.peer_id)[-1]["content"],
+                         "Tin riêng")
+
+
+if __name__ == "__main__":
+    unittest.main()

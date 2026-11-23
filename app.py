@@ -2,6 +2,7 @@
 
 import argparse
 import queue
+import shlex
 import socket
 import sys
 import threading
@@ -17,6 +18,8 @@ from tcp_transport import (ChatSession, accept_loop, close_connection,
                            send_message)
 from udp_discovery import UDPDiscovery
 from chat_manager import ChatManager
+from group_chat import GroupChatManager
+from protocol import TYPE_GROUP_INVITE
 
 HANDSHAKE_TIMEOUT = 5.0
 
@@ -87,6 +90,11 @@ class ChatApp:
             self_name=self.name,
             ui_queue=self.ui_queue,
         )
+        self.group_manager = GroupChatManager(self.peer_id, self.registry,
+                                              self._on_group_event)
+        self._active_group_id: str | None = None
+        self._group_unread_counts: dict[str, int] = {}
+        self._group_history_archive: dict[str, dict] = {}
 
         options = {"broadcast_ip": broadcast_ip, "on_peer_event": self._on_peer_event}
         if udp_port is not None:
@@ -123,6 +131,7 @@ class ChatApp:
         """Cả hai: dừng discovery, đóng socket và chờ các luồng kết thúc."""
         self._stop.set()
         self.discovery.stop()
+        self.group_manager.stop()
         if self._listener is not None:
             self._listener.close()
             self._listener = None
@@ -163,6 +172,7 @@ class ChatApp:
         """Server: nhận CHAT_OPEN và gắn socket được accept với peer."""
         reserved = False
         activated = False
+        group_accepted = False
         session = None
         try:
             conn.settimeout(HANDSHAKE_TIMEOUT)
@@ -170,6 +180,12 @@ class ChatApp:
             if opening is None:
                 raise EOFError("Peer đóng trước CHAT_OPEN")
             validate_tcp_message(opening)
+            if opening["type"] == TYPE_GROUP_INVITE:
+                group_accepted = self.group_manager.accept_invite(conn, opening)
+                if group_accepted:
+                    with self._connections_lock:
+                        self._connections.discard(conn)
+                return
             if opening["type"] != TYPE_CHAT_OPEN:
                 raise ValueError("Frame đầu tiên phải là CHAT_OPEN")
             peer_id = opening["peer_id"]
@@ -225,7 +241,7 @@ class ChatApp:
                     self._pending_incoming = False
             if reserved or activated:
                 self._incoming_ready.set()
-            if not activated:
+            if not activated and not group_accepted:
                 with self._connections_lock:
                     self._connections.discard(conn)
                 close_connection(conn)
@@ -243,6 +259,8 @@ class ChatApp:
         peer = self.registry.get_peer(peer_id)
         if peer is None:
             raise ValueError("Không tìm thấy peer; dùng /list để xem peer_id")
+        with self._connections_lock:
+            self._active_group_id = None
 
         with self._connections_lock:
             if self._active_session is not None:
@@ -436,6 +454,152 @@ class ChatApp:
             session.close()
         self._print(f"[TCP] Đã đóng kết nối và rời phòng chat với {self._peer_name(session.peer_id)}")
 
+    def create_group(self, name: str, peer_ids: list[str]) -> str:
+        """Host: mời nhiều peer bằng các worker rồi mở phòng nhóm."""
+        room = self.group_manager.create_group(name, peer_ids)
+        self.chat_manager.leave_conversation()
+        with self._connections_lock:
+            self._active_group_id = room.group_id
+            self._group_unread_counts[room.group_id] = 0
+        self._print(f"[GROUP] Đã mở {room.name} ({room.group_id}); gõ tin để gửi cho nhóm")
+        return room.group_id
+
+    def resolve_group_id(self, group_ref: str) -> str:
+        """Cả hai: tìm phòng theo ID hoặc tên duy nhất trên máy này."""
+        group_ref = group_ref.strip()
+        if self.group_manager.get_room(group_ref) is not None:
+            return group_ref
+        matches = [room["group_id"] for room in self.group_manager.list_rooms()
+                   if room["name"].casefold() == group_ref.casefold()]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise ValueError("Có nhiều phòng cùng tên; dùng group_id từ /group list")
+        raise ValueError(f"Không tìm thấy phòng nhóm '{group_ref}'; dùng /group list")
+
+    def open_group(self, group_id: str) -> None:
+        """Cả hai: chọn phòng theo ID hoặc tên mà không đóng Private Chat."""
+        group_id = self.resolve_group_id(group_id)
+        room = self.group_manager.get_room(group_id)
+        if room is None:
+            raise ValueError("Không tìm thấy phòng nhóm")
+        self.chat_manager.leave_conversation()
+        with self._connections_lock:
+            self._active_group_id = group_id
+            self._group_unread_counts[group_id] = 0
+        snapshot = room.snapshot()
+        self._print(f"[GROUP] Đang ở {snapshot['name']} ({group_id})")
+        self._print_group_history(snapshot["history"])
+
+    def get_group_history(self, group_ref: str | None = None) -> tuple[str, list[dict]]:
+        """Cả hai: đọc lịch sử của phòng đang mở hoặc phòng đã đóng."""
+        if group_ref is None:
+            with self._connections_lock:
+                group_ref = self._active_group_id
+        if group_ref is None:
+            raise ValueError("Chưa chọn phòng nhóm; dùng /group history <group_id|tên>")
+        group_ref = group_ref.strip()
+        rooms = {room["group_id"]: room for room in self.group_manager.list_rooms()}
+        with self._connections_lock:
+            archived = {group_id: {"name": room["name"],
+                                   "history": [dict(message) for message in room["history"]]}
+                        for group_id, room in self._group_history_archive.items()}
+        rooms = {**archived, **rooms}
+        if group_ref in rooms:
+            snapshot = rooms[group_ref]
+        else:
+            matches = [room for room in rooms.values()
+                       if room["name"].casefold() == group_ref.casefold()]
+            if len(matches) > 1:
+                raise ValueError("Có nhiều phòng cùng tên; dùng group_id để xem lịch sử")
+            if not matches:
+                raise ValueError(f"Không tìm thấy lịch sử nhóm '{group_ref}'")
+            snapshot = matches[0]
+        return snapshot["name"], snapshot["history"]
+
+    def _print_group_history(self, history: list[dict]) -> None:
+        """Cả hai: hiển thị tin nhóm theo thứ tự lưu trong bộ nhớ."""
+        self._print(f"--- Lịch sử nhóm ({len(history)} tin) ---")
+        for message in history:
+            sender = "Tôi" if message["sender_id"] == self.peer_id else self._peer_name(message["sender_id"])
+            self._print(f"  [{sender}]: {message['content']}")
+
+    def get_group_unread_count(self, group_ref: str) -> int:
+        """Cả hai: lấy số tin chưa đọc của một phòng nhóm."""
+        group_id = self.resolve_group_id(group_ref)
+        with self._connections_lock:
+            return self._group_unread_counts.get(group_id, 0)
+
+    def send_group_chat(self, content: str) -> None:
+        """Cả hai: gửi văn bản tới phòng nhóm đang chọn."""
+        with self._connections_lock:
+            group_id = self._active_group_id
+        if group_id is None:
+            raise ValueError("Chưa chọn phòng nhóm")
+        self.group_manager.send_chat(group_id, content)
+
+    def leave_group(self, group_id: str | None = None) -> None:
+        """Cả hai: rời nhóm theo ID hoặc tên; host đóng phòng."""
+        if group_id is None:
+            with self._connections_lock:
+                group_id = self._active_group_id
+        if group_id is None:
+            raise ValueError("Chưa chọn phòng nhóm")
+        group_id = self.resolve_group_id(group_id)
+        self.group_manager.leave_group(group_id)
+        with self._connections_lock:
+            if self._active_group_id == group_id:
+                self._active_group_id = None
+            self._group_unread_counts.pop(group_id, None)
+
+    def get_active_group(self) -> str | None:
+        """Cả hai: đọc ID phòng nhóm đang mở dưới lock."""
+        with self._connections_lock:
+            return self._active_group_id
+
+    def back_group(self) -> None:
+        """Cả hai: về sảnh mà vẫn duy trì socket của nhóm."""
+        with self._connections_lock:
+            self._active_group_id = None
+            private = self._active_session
+        if private is not None:
+            self.chat_manager.open_conversation(private.peer_id)
+
+    def _on_group_event(self, event: str, room, detail: dict | None) -> None:
+        """Cả hai: hiển thị tin và thay đổi thành viên nhóm từ worker."""
+        if event == "closed":
+            snapshot = room.snapshot()
+            with self._connections_lock:
+                was_active = self._active_group_id == room.group_id
+                if was_active:
+                    self._active_group_id = None
+                self._group_unread_counts.pop(room.group_id, None)
+                self._group_history_archive[room.group_id] = snapshot
+                private = self._active_session
+            if was_active and private is not None:
+                self.chat_manager.open_conversation(private.peer_id)
+            self._print(f"[GROUP] Phòng {room.name} đã đóng")
+        elif event == "invited":
+            self._print(f"[GROUP] Đã tham gia {room.name} ({room.group_id}); dùng /group open {room.group_id}")
+        elif event == "message" and detail is not None:
+            with self._connections_lock:
+                active = self._active_group_id == room.group_id
+                if not active:
+                    unread = self._group_unread_counts.get(room.group_id, 0) + 1
+                    self._group_unread_counts[room.group_id] = unread
+            sender = self._peer_name(detail["sender_id"])
+            if active:
+                self._print(f"\n[GROUP {room.name}] {sender}: {detail['content']}")
+            else:
+                self._print(f"\n[GROUP] Tin mới trong {room.name} từ {sender} "
+                            f"(Chưa đọc: {unread}). Dùng /group open {room.group_id} để vào xem.")
+        elif event == "invite_failed" and detail is not None:
+            self._print(f"[GROUP] Không mời được {self._peer_name(detail['peer_id'])}: {detail['reason']}")
+        elif event == "left" and detail is not None:
+            self._print(f"[GROUP] {self._peer_name(detail['peer_id'])} đã rời {room.name}")
+        elif event == "error" and detail is not None:
+            self._print(f"[GROUP] Lỗi {room.name}: {detail['reason']}")
+
     def _peer_name(self, peer_id: str) -> str:
         """Cả hai: lấy tên hiển thị từ registry nếu có."""
         peer = self.registry.get_peer(peer_id)
@@ -467,7 +631,7 @@ def main() -> None:
     try:
         app.start()
         print(f"Đang chạy: {args.name}, TCP {args.port}, ID {app.peer_id}")
-        print("Lệnh: /list, /chat <peer_id>, /leave, /history, /status <online|away>, /help, /quit")
+        print("Lệnh: /list, /chat <peer_id>, /group, /back, /leave, /history, /status, /help, /quit")
         while True:
             line = input("> ").strip()
             if not line:
@@ -487,12 +651,55 @@ def main() -> None:
                 elif line.startswith("/chat "):
                     target = line[6:].strip()
                     app.select_peer(target)
-                elif line == "/back":
-                    prev_id = app.back()
-                    if prev_id:
-                        print(f"[TCP] Đã quay về màn hình ngoài (sảnh chờ). Kết nối với {app._peer_name(prev_id)} vẫn được duy trì.")
+                elif line == "/group" or line.startswith("/group "):
+                    parts = shlex.split(line)
+                    action = parts[1] if len(parts) > 1 else "help"
+                    if action == "create" and len(parts) >= 5:
+                        app.create_group(parts[2], parts[3:])
+                    elif action == "list" and len(parts) == 2:
+                        rooms = app.group_manager.list_rooms()
+                        for room in rooms:
+                            unread = app.get_group_unread_count(room["group_id"])
+                            unread_badge = f" [Mới: {unread}]" if unread else ""
+                            print(f"{room['group_id']}  {room['name']}  "
+                                  f"({len(room['members'])} thành viên){unread_badge}")
+                        if not rooms:
+                            print("Chưa có phòng nhóm")
+                    elif action == "open" and len(parts) == 3:
+                        app.open_group(parts[2])
+                    elif action == "history" and len(parts) <= 3:
+                        name, history = app.get_group_history(parts[2] if len(parts) == 3 else None)
+                        print(f"[GROUP] {name}")
+                        app._print_group_history(history)
+                    elif action == "members" and len(parts) <= 3:
+                        group_id = parts[2] if len(parts) == 3 else app.get_active_group()
+                        if group_id is not None:
+                            group_id = app.resolve_group_id(group_id)
+                        room = app.group_manager.get_room(group_id) if group_id else None
+                        if room is None:
+                            raise ValueError("Chưa chọn phòng nhóm")
+                        print("Thành viên:", ", ".join(
+                            app._peer_name(pid) for pid in room.snapshot()["members"]))
+                    elif action == "leave" and len(parts) <= 3:
+                        app.leave_group(parts[2] if len(parts) == 3 else None)
+                    elif action == "back" and len(parts) == 2:
+                        app.back_group()
+                        print("Đã về sảnh; phòng nhóm vẫn kết nối")
                     else:
-                        print("Bạn đang ở màn hình ngoài rồi.")
+                        print('Nhóm: /group create "Tên nhóm" <peer_id1> <peer_id2> [...], '
+                              '/group list, /group open <group_id|tên>, /group history [group_id|tên], '
+                              '/group members [group_id|tên], '
+                              '/group back, /group leave [group_id|tên]')
+                elif line == "/back":
+                    if app.get_active_group():
+                        app.back_group()
+                        print("[GROUP] Đã về sảnh; phòng nhóm vẫn kết nối")
+                    else:
+                        prev_id = app.back()
+                        if prev_id:
+                            print(f"[TCP] Đã quay về màn hình ngoài (sảnh chờ). Kết nối với {app._peer_name(prev_id)} vẫn được duy trì.")
+                        else:
+                            print("Bạn đang ở màn hình ngoài rồi.")
                 elif line.startswith("/leave"):
                     parts = line.split(maxsplit=1)
                     target = parts[1].strip() if len(parts) > 1 else None
@@ -514,11 +721,15 @@ def main() -> None:
                 elif line.startswith("/status "):
                     app.discovery.set_status(line[8:].strip())
                 elif line == "/help":
-                    print("/list, /chat <peer_id>, /back, /leave [peer_id], /history [peer_id], /status <online|away>, /quit")
+                    print("/list, /chat <peer_id>, /back, /leave [peer_id], /history [peer_id], "
+                          "/status <online|away>, /group (xem lệnh nhóm), /quit")
                 elif line.startswith("/"):
                     print("Lệnh không hợp lệ; dùng /help")
                 else:
-                    app.send_chat(line)
+                    if app.get_active_group():
+                        app.send_group_chat(line)
+                    else:
+                        app.send_chat(line)
             except (OSError, ValueError, EOFError) as exc:
                 print(f"[LỖI] {exc}")
     except (KeyboardInterrupt, EOFError):

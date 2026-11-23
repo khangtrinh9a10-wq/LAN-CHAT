@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from config import DEFAULT_TCP_PORT, TCP_BIND_IP
-from protocol import (TYPE_CHAT_CLOSE, recv_frame, send_frame,
+from protocol import (GROUP_MESSAGE_TYPES, TYPE_CHAT_CLOSE, recv_frame, send_frame,
                       validate_tcp_message)
 
 
@@ -98,6 +98,8 @@ def receive_loop(session: ChatSession, stop: threading.Event,
             elif message["type"] == "CHAT":
                 if message["sender_id"] != session.peer_id:
                     raise ValueError("CHAT không khớp peer")
+            elif message["type"] in GROUP_MESSAGE_TYPES:
+                pass  # Ứng dụng kiểm tra vai trò host/member và group_id.
             else:
                 raise ValueError("Thông điệp bắt tay xuất hiện sau khi mở chat")
             on_message(session, message)

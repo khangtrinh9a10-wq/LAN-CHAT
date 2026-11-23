@@ -25,3 +25,20 @@ Câu hỏi tổng kết:
 - CÂU HỎI TRỌNG TÂM: Hãy thiết kế hệ thống (dùng TCP và UDP) để các client có thể thiết lập kết nối với nhau? Biết rằng ta tạo kết nối TCP để truyền tin giữa 2 client, hãy mô tả quá trình client A gửi 1 gói tin nhắn tới B?
 
 Day 2:
+
+- applica
+
+
+Private chat 1-1:
+- logic chat full-duplex
+
+Multi chat:
+- Multi-thread
+- Thread safety (Race condition)
+- Thread lock
+
+Chung:
+- TCP message framming
+- history
+- queue
+- unread
