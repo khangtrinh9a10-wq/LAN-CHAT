@@ -21,9 +21,14 @@ import json
 import os
 import socket
 import struct
+import tempfile
 import threading
 import time
 from typing import Callable, Optional
+import uuid
+
+from protocol import (TYPE_FILE_ANNOUNCE, TYPE_GROUP_FILE_ANNOUNCE,
+                      build_file_announcement)
 
 # Cấu hình mặc định cho truyền file
 DEFAULT_DOWNLOADS_DIR = "downloads"
@@ -31,9 +36,7 @@ FILE_CHUNK_SIZE = 64 * 1024  # 64 KB mỗi lần đọc/ghi socket
 FILE_SOCKET_TIMEOUT = 15.0   # 15 giây timeout cho socket truyền file
 FILE_MAGIC_HEADER = b"LANC_FILE_V1"
 
-# Định dạng các loại thông điệp điều khiển truyền file trên kênh Chat
-TYPE_FILE_ANNOUNCE = "FILE_ANNOUNCE"
-TYPE_GROUP_FILE_ANNOUNCE = "GROUP_FILE_ANNOUNCE"
+_download_paths_lock = threading.Lock()
 
 
 class FileTransferError(Exception):
@@ -82,7 +85,8 @@ class FileMetadata:
         )
 
 
-def calculate_file_sha256(file_path: str, chunk_size: int = FILE_CHUNK_SIZE) -> tuple[int, str]:
+def calculate_file_sha256(file_path: str, chunk_size: int = FILE_CHUNK_SIZE,
+                          cancel_event: threading.Event | None = None) -> tuple[int, str]:
     """Tính toán kích thước tệp và mã băm SHA-256 theo từng chunk để không tốn RAM.
     
     Args:
@@ -100,6 +104,8 @@ def calculate_file_sha256(file_path: str, chunk_size: int = FILE_CHUNK_SIZE) -> 
 
     with open(file_path, "rb") as f:
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise FileTransferError("Đã hủy chuẩn bị tệp")
             chunk = f.read(chunk_size)
             if not chunk:
                 break
@@ -183,10 +189,15 @@ class FileServer:
     def start(self) -> int:
         """Khởi động server truyền file và trả về cổng thực tế đang lắng nghe."""
         self._server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._server_sock.bind((self.bind_ip, self.requested_port))
-        self._server_sock.listen(10)
-        self._server_sock.settimeout(1.0)
+        try:
+            self._server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self._server_sock.bind((self.bind_ip, self.requested_port))
+            self._server_sock.listen(10)
+            self._server_sock.settimeout(1.0)
+        except OSError:
+            self._server_sock.close()
+            self._server_sock = None
+            raise
 
         self.actual_port = self._server_sock.getsockname()[1]
         self._stop_event.clear()
@@ -213,13 +224,11 @@ class FileServer:
         if not os.path.isfile(abs_path):
             raise FileNotFoundError(f"Tệp tin không tồn tại: {file_path}")
 
-        file_size, sha256_hex = calculate_file_sha256(abs_path)
+        file_size, sha256_hex = calculate_file_sha256(abs_path, cancel_event=self._stop_event)
         file_name = os.path.basename(abs_path)
 
         if not transfer_id:
-            transfer_id = hashlib.md5(
-                f"{abs_path}:{file_size}:{time.time()}".encode("utf-8")
-            ).hexdigest()
+            transfer_id = uuid.uuid4().hex
 
         metadata = FileMetadata(
             transfer_id=transfer_id,
@@ -234,6 +243,8 @@ class FileServer:
         )
 
         with self._lock:
+            if self._stop_event.is_set():
+                raise FileTransferError("FileServer đã dừng")
             self._shared_files[transfer_id] = {
                 "path": abs_path,
                 "metadata": metadata,
@@ -258,6 +269,9 @@ class FileServer:
                 break
 
             with self._lock:
+                if self._stop_event.is_set():
+                    conn.close()
+                    return
                 self._active_connections.add(conn)
 
             worker = threading.Thread(
@@ -276,15 +290,19 @@ class FileServer:
 
             # 1. Đọc frame yêu cầu từ client (Header 4-byte độ dài + JSON UTF-8)
             raw_len = self._recv_exact(conn, 4)
-            if not raw_len:
+            if len(raw_len) != 4:
                 return
             req_len = struct.unpack("!I", raw_len)[0]
-            if req_len > 65536:
+            if not 0 < req_len <= 65536:
                 raise ValueError("Header yêu cầu tệp quá lớn")
 
             raw_req = self._recv_exact(conn, req_len)
             request = json.loads(raw_req.decode("utf-8"))
+            if not isinstance(request, dict) or request.get("action") != "PULL":
+                raise ValueError("Yêu cầu tải tệp không hợp lệ")
             transfer_id = request.get("transfer_id", "")
+            if not isinstance(transfer_id, str):
+                raise ValueError("transfer_id phải là chuỗi")
 
             # 2. Kiểm tra tính hợp lệ của transfer_id
             with self._lock:
@@ -365,12 +383,10 @@ class FileServer:
         with self._lock:
             conns = list(self._active_connections)
             self._active_connections.clear()
+            self._shared_files.clear()
 
         for c in conns:
-            try:
-                c.close()
-            except OSError:
-                pass
+            _close_file_socket(c)
 
         if self._accept_thread and self._accept_thread.is_alive():
             self._accept_thread.join(timeout=1.0)
@@ -379,6 +395,40 @@ class FileServer:
 # ==============================================================================
 # 2. PHÍA NHẬN TỆP TIN: FileDownloader (On-Demand Binary Stream Puller)
 # ==============================================================================
+
+def _close_file_socket(sock: socket.socket) -> None:
+    """Đánh thức kết nối tải đang đợi và giải phóng socket."""
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    sock.close()
+
+
+class _DownloadCancellation(threading.Event):
+    """Hủy worker tải và đánh thức socket đang chờ I/O."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._socket_lock = threading.Lock()
+        self._socket: socket.socket | None = None
+
+    def attach(self, sock: socket.socket) -> None:
+        with self._socket_lock:
+            if self.is_set():
+                raise FileTransferError("Đã hủy tải tệp")
+            self._socket = sock
+
+    def detach(self) -> None:
+        with self._socket_lock:
+            self._socket = None
+
+    def set(self) -> None:
+        with self._socket_lock:
+            super().set()
+            if self._socket is not None:
+                _close_file_socket(self._socket)
+
 
 class FileDownloader:
     """Luồng kéo tệp tin nhị phân trực tiếp từ FileServer của người gửi.
@@ -399,17 +449,17 @@ class FileDownloader:
         cancel_event: Optional[threading.Event] = None,
     ) -> str:
         """Tải tệp tin đồng bộ (Blocking). Trả về đường dẫn tệp hoàn tất trên đĩa."""
-        if isinstance(metadata, dict):
-            metadata = FileMetadata.from_dict(metadata)
-
+        raw_metadata = metadata if isinstance(metadata, dict) else metadata.to_dict()
+        metadata = FileMetadata.from_dict(build_file_announcement(raw_metadata)["file_metadata"])
         os.makedirs(target_dir, exist_ok=True)
-        final_path = get_unique_filepath(target_dir, metadata.file_name)
-        part_path = f"{final_path}.{metadata.transfer_id[:8]}.part"
+        part_path = None
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.settimeout(FILE_SOCKET_TIMEOUT)
 
         try:
+            if isinstance(cancel_event, _DownloadCancellation):
+                cancel_event.attach(sock)
             sock.connect((metadata.sender_ip, metadata.sender_port))
 
             # 1. Gửi yêu cầu kéo tệp (Header 4 byte + JSON UTF-8)
@@ -426,6 +476,8 @@ class FileDownloader:
                 raw_len.extend(chunk)
 
             resp_len = struct.unpack("!I", bytes(raw_len))[0]
+            if not 0 < resp_len <= 65536:
+                raise FileTransferError("Độ dài phản hồi tệp không hợp lệ")
             raw_resp = bytearray()
             while len(raw_resp) < resp_len:
                 chunk = sock.recv(resp_len - len(raw_resp))
@@ -434,6 +486,8 @@ class FileDownloader:
                 raw_resp.extend(chunk)
 
             response = json.loads(raw_resp.decode("utf-8"))
+            if not isinstance(response, dict):
+                raise FileTransferError("Phản hồi tệp phải là JSON object")
             if response.get("status") != "OK":
                 raise FileNotFoundTransferError(response.get("message", "Lỗi tải tệp"))
 
@@ -441,7 +495,9 @@ class FileDownloader:
             hasher = hashlib.sha256()
             bytes_received = 0
 
-            with open(part_path, "wb") as f:
+            with tempfile.NamedTemporaryFile(mode="wb", dir=target_dir,
+                                             suffix=".part", delete=False) as f:
+                part_path = f.name
                 while bytes_received < metadata.file_size:
                     if cancel_event and cancel_event.is_set():
                         raise FileTransferError("Người dùng đã hủy quá trình tải tệp")
@@ -464,25 +520,29 @@ class FileDownloader:
             # 4. Kiểm tra toàn vẹn mã băm SHA-256
             calculated_hash = hasher.hexdigest()
             if calculated_hash.lower() != metadata.sha256.lower():
-                if os.path.exists(part_path):
-                    os.remove(part_path)
                 raise FileIntegrityError(
                     f"SHA-256 không khớp! File bị lỗi dữ liệu.\n"
                     f"Kỳ vọng: {metadata.sha256}\nThực tế: {calculated_hash}"
                 )
 
             # 5. Đổi tên từ .part thành tên file hoàn tất
-            os.rename(part_path, final_path)
+            with _download_paths_lock:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise FileTransferError("Đã hủy tải tệp")
+                final_path = get_unique_filepath(target_dir, metadata.file_name)
+                os.rename(part_path, final_path)
             return final_path
 
         except Exception:
-            if os.path.exists(part_path):
+            if part_path is not None:
                 try:
                     os.remove(part_path)
                 except OSError:
                     pass
             raise
         finally:
+            if isinstance(cancel_event, _DownloadCancellation):
+                cancel_event.detach()
             sock.close()
 
     @staticmethod
@@ -494,7 +554,7 @@ class FileDownloader:
         on_error: Optional[Callable[[Exception], None]] = None,
     ) -> tuple[threading.Thread, threading.Event]:
         """Tải tệp tin bất đồng bộ trên một worker thread riêng để không chặn UI/CLI."""
-        cancel_event = threading.Event()
+        cancel_event = _DownloadCancellation()
 
         def _worker():
             try:
@@ -504,11 +564,12 @@ class FileDownloader:
                     on_progress=on_progress,
                     cancel_event=cancel_event,
                 )
-                if on_complete:
-                    on_complete(saved_path)
             except Exception as exc:
                 if on_error:
                     on_error(exc)
+            else:
+                if on_complete:
+                    on_complete(saved_path)
 
         thread = threading.Thread(
             target=_worker,
@@ -542,44 +603,43 @@ class FileTransferManager:
         self.downloads_dir = downloads_dir
         self.server = FileServer(bind_ip="0.0.0.0", port=0)
         self._server_started = False
-        self._active_downloads: dict[str, threading.Event] = {}
+        self._closed = False
+        self._lock = threading.Lock()
+        self._active_downloads: dict[tuple[str, str], tuple[threading.Thread, threading.Event]] = {}
 
     def ensure_server_running(self) -> int:
         """Đảm bảo FileServer đã khởi chạy, trả về port đang lắng nghe."""
-        if not self._server_started:
-            port = self.server.start()
-            self._server_started = True
-            return port
-        return self.server.actual_port
+        with self._lock:
+            if self._closed:
+                raise FileTransferError("Trình quản lý tệp đã dừng")
+            if not self._server_started:
+                self.server.start()
+                self._server_started = True
+            return self.server.actual_port
 
     def prepare_file_announcement(
         self,
         file_path: str,
         group_id: Optional[str] = None,
         description: str = "",
+        *,
+        sender_ip: str | None = None,
     ) -> dict:
-        """Chuẩn bị bản tin JSON thông báo chia sẻ tệp để gửi vào Group hoặc Chat 1-1.
-        
-        Bản tin này có kích thước siêu nhẹ (< 1 KB), có thể nhúng trực tiếp vào
-        giao thức CHAT hoặc GROUP_CHAT hiện có của Khang mà không làm nghẽn socket.
-        """
-        port = self.ensure_server_running()
+        """Đăng ký tệp và tạo frame thông báo riêng cho kênh chat."""
+        self.ensure_server_running()
         metadata = self.server.register_file(
             file_path=file_path,
             sender_id=self.self_peer_id,
-            sender_ip=self.self_ip,
+            sender_ip=sender_ip if sender_ip is not None else self.self_ip,
             group_id=group_id,
             description=description,
         )
 
-        msg_type = TYPE_GROUP_FILE_ANNOUNCE if group_id else TYPE_FILE_ANNOUNCE
-        return {
-            "type": msg_type,
-            "sender_id": self.self_peer_id,
-            "group_id": group_id,
-            "content": f"[TỆP TIN] {metadata.file_name} ({format_bytes(metadata.file_size)})",
-            "file_metadata": metadata.to_dict(),
-        }
+        try:
+            return build_file_announcement(metadata.to_dict())
+        except ValueError:
+            self.server.unregister_file(metadata.transfer_id)
+            raise
 
     def fetch_file(
         self,
@@ -589,31 +649,53 @@ class FileTransferManager:
         on_error: Optional[Callable[[Exception], None]] = None,
     ) -> tuple[threading.Thread, threading.Event]:
         """Tự động tải tệp tin chạy ngầm về thư mục downloads/ khi nhận được thông báo."""
-        transfer_id = file_metadata_dict.get("transfer_id", "")
-        thread, cancel_event = FileDownloader.download_async(
-            metadata=file_metadata_dict,
-            target_dir=self.downloads_dir,
-            on_progress=on_progress,
-            on_complete=on_complete,
-            on_error=on_error,
-        )
-        if transfer_id:
-            self._active_downloads[transfer_id] = cancel_event
-        return thread, cancel_event
+        meta = build_file_announcement(file_metadata_dict)["file_metadata"]
+        key = (meta["sender_id"], meta["transfer_id"])
+
+        def finish(callback, result):
+            try:
+                if callback is not None:
+                    callback(result)
+            finally:
+                with self._lock:
+                    self._active_downloads.pop(key, None)
+
+        with self._lock:
+            if self._closed:
+                raise FileTransferError("Trình quản lý tệp đã dừng")
+            if key in self._active_downloads:
+                return self._active_downloads[key]
+            download = FileDownloader.download_async(
+                metadata=meta, target_dir=self.downloads_dir,
+                on_progress=on_progress,
+                on_complete=lambda path: finish(on_complete, path),
+                on_error=lambda error: finish(on_error, error),
+            )
+            self._active_downloads[key] = download
+            return download
 
     def cancel_download(self, transfer_id: str) -> bool:
         """Hủy một lượt tải tệp đang diễn ra."""
-        cancel_event = self._active_downloads.pop(transfer_id, None)
-        if cancel_event:
-            cancel_event.set()
-            return True
-        return False
+        with self._lock:
+            events = [event for (_, item_id), (_, event) in self._active_downloads.items()
+                      if item_id == transfer_id]
+        for event in events:
+            event.set()
+        return bool(events)
 
     def close(self) -> None:
         """Dọn dẹp và đóng toàn bộ server truyền file."""
-        for cancel in self._active_downloads.values():
-            cancel.set()
-        self._active_downloads.clear()
-        if self._server_started:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            downloads = list(self._active_downloads.values())
+            server_started = self._server_started
+        for _, event in downloads:
+            event.set()
+        if server_started:
             self.server.stop()
-            self._server_started = False
+        deadline = time.monotonic() + 2
+        for thread, _ in downloads:
+            if thread is not threading.current_thread():
+                thread.join(timeout=max(0, deadline - time.monotonic()))

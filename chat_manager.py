@@ -7,7 +7,7 @@ import time
 from typing import Any, Callable
 import uuid
 
-from protocol import validate_chat_message
+from protocol import describe_file, validate_chat_message
 
 
 class ChatManager:
@@ -39,6 +39,7 @@ class ChatManager:
         # Trạng thái tin nhắn và hội thoại
         self._histories: dict[str, list[dict]] = {}
         self._unread_counts: dict[str, int] = {}
+        self._file_statuses: dict[tuple[str, str], str] = {}
         self._active_conversation_id: str | None = None
 
         # Chống lặp tin nhắn (Idempotency) - lưu tối đa 1000 msg_id gần nhất
@@ -280,7 +281,11 @@ class ChatManager:
             "is_me": False,
             "kind": kind,
         }
+        return self._record_incoming(conversation_id, record)
 
+    def _record_incoming(self, conversation_id: str, record: dict) -> dict | None:
+        """Lưu nội dung nhận đến và cập nhật unread trong cùng một lock."""
+        msg_id = record["msg_id"]
         with self._lock:
             # Atomic Check-Then-Act: chống lặp tin nhắn
             if msg_id in self._seen_msg_set:
@@ -315,6 +320,40 @@ class ChatManager:
                 })
 
             return dict(record)
+
+    def record_private_file(self, peer_id: str, metadata: dict, sender_name: str,
+                            *, outgoing: bool = False) -> bool:
+        """Lưu một thông báo tệp riêng và tính unread như tin nhắn nhận đến."""
+        key = (metadata["sender_id"], metadata["transfer_id"])
+        record = {"msg_id": f"file:{key[0]}:{key[1]}", "conversation_id": peer_id,
+                  "sender_id": key[0], "transfer_id": key[1], "sender_name": sender_name,
+                  "content": describe_file(metadata), "timestamp": time.time(), "kind": "file",
+                  "is_self": outgoing, "is_me": outgoing}
+        if not outgoing:
+            return self._record_incoming(peer_id, record) is not None
+        with self._lock:
+            self._histories.setdefault(peer_id, []).append(record)
+        return True
+
+    def set_file_status(self, key: tuple[str, str], status: str) -> None:
+        """Lưu trạng thái tệp để lịch sử riêng và nhóm cùng hiển thị."""
+        with self._lock:
+            self._file_statuses[key] = status
+
+    def begin_file_download(self, key: tuple[str, str]) -> bool:
+        """Chỉ nhận một lượt tải cho mỗi người gửi và ID tệp."""
+        with self._lock:
+            if key in self._file_statuses:
+                return False
+            self._file_statuses[key] = "Đang tải"
+            return True
+
+    def history_content(self, record: dict) -> str:
+        """Thêm trạng thái nếu bản ghi lịch sử tương ứng với một tệp."""
+        key = (record["sender_id"], record.get("transfer_id"))
+        with self._lock:
+            status = self._file_statuses.get(key)
+        return f"{record['content']} [{status}]" if status else record["content"]
 
     def add_system_notice(self, conversation_id: str, text: str) -> dict:
         """Chèn thông báo hệ thống (peer ngắt kết nối, offline, thay đổi mạng) vào hội thoại.

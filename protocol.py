@@ -1,6 +1,9 @@
 """Định dạng HELLO qua UDP và CHAT qua TCP của LAN Chat."""
 
+import ipaddress
 import json
+from pathlib import PureWindowsPath
+import re
 import socket
 import struct
 
@@ -18,10 +21,13 @@ TYPE_GROUP_MEMBERS = "GROUP_MEMBERS"
 TYPE_GROUP_CHAT = "GROUP_CHAT"
 TYPE_GROUP_LEAVE = "GROUP_LEAVE"
 TYPE_GROUP_CLOSE = "GROUP_CLOSE"
+TYPE_FILE_ANNOUNCE = "FILE_ANNOUNCE"
+TYPE_GROUP_FILE_ANNOUNCE = "GROUP_FILE_ANNOUNCE"
+FILE_ANNOUNCEMENT_TYPES = (TYPE_FILE_ANNOUNCE, TYPE_GROUP_FILE_ANNOUNCE)
 GROUP_MESSAGE_TYPES = frozenset((TYPE_GROUP_INVITE, TYPE_GROUP_JOIN,
                                  TYPE_GROUP_DECLINE, TYPE_GROUP_MEMBERS,
                                  TYPE_GROUP_CHAT, TYPE_GROUP_LEAVE,
-                                 TYPE_GROUP_CLOSE))
+                                 TYPE_GROUP_CLOSE, TYPE_GROUP_FILE_ANNOUNCE))
 
 
 def build_hello_message(peer_id: str, name: str, tcp_port: int,
@@ -85,6 +91,8 @@ def validate_chat_message(message: dict) -> dict:
         raise ValueError("sender_id phải là chuỗi không rỗng")
     if not isinstance(message.get("content"), str):
         raise ValueError("content phải là chuỗi")
+    if "file_metadata" in message:
+        raise ValueError("CHAT không chứa file_metadata")
     return message
 
 
@@ -95,6 +103,8 @@ def validate_tcp_message(message: dict) -> dict:
     message_type = message.get("type")
     if message_type == TYPE_CHAT:
         return validate_chat_message(message)
+    if message_type in FILE_ANNOUNCEMENT_TYPES:
+        return validate_file_announcement(message)
     if message_type in (TYPE_GROUP_INVITE, TYPE_GROUP_JOIN,
                         TYPE_GROUP_DECLINE, TYPE_GROUP_MEMBERS,
                         TYPE_GROUP_CHAT, TYPE_GROUP_LEAVE, TYPE_GROUP_CLOSE):
@@ -114,6 +124,8 @@ def validate_group_message(message: dict) -> dict:
     if not isinstance(message, dict):
         raise ValueError("Thông điệp nhóm phải là JSON object")
     message_type = message.get("type")
+    if message_type == TYPE_GROUP_FILE_ANNOUNCE:
+        return validate_file_announcement(message)
     if message_type not in (TYPE_GROUP_INVITE, TYPE_GROUP_JOIN,
                             TYPE_GROUP_DECLINE, TYPE_GROUP_MEMBERS,
                             TYPE_GROUP_CHAT, TYPE_GROUP_LEAVE, TYPE_GROUP_CLOSE):
@@ -133,6 +145,8 @@ def validate_group_message(message: dict) -> dict:
                 or len(members) != len(set(members))):
             raise ValueError("GROUP_MEMBERS cần danh sách peer_id duy nhất")
     elif message_type == TYPE_GROUP_CHAT:
+        if "file_metadata" in message:
+            raise ValueError("GROUP_CHAT không chứa file_metadata")
         if not isinstance(message.get("content"), str) or not message["content"].strip():
             raise ValueError("GROUP_CHAT cần content không rỗng")
         if not isinstance(message.get("msg_id"), str) or not message["msg_id"]:
@@ -141,6 +155,61 @@ def validate_group_message(message: dict) -> dict:
         if not isinstance(message.get("reason"), str):
             raise ValueError("GROUP_DECLINE cần reason")
     return message
+
+
+def build_file_announcement(metadata: dict) -> dict:
+    """Tạo frame điều khiển riêng từ metadata do FileTransferManager đăng ký."""
+    message = {"type": TYPE_FILE_ANNOUNCE, "sender_id": metadata.get("sender_id"),
+               "file_metadata": dict(metadata)}
+    if metadata.get("group_id") is not None:
+        message.update(type=TYPE_GROUP_FILE_ANNOUNCE, group_id=metadata["group_id"])
+    return validate_file_announcement(message)
+
+
+def validate_file_announcement(message: dict) -> dict:
+    """Kiểm tra phạm vi, người gửi và metadata trước khi mở kết nối tải."""
+    if not isinstance(message, dict) or message.get("type") not in FILE_ANNOUNCEMENT_TYPES:
+        raise ValueError("Loại thông báo tệp không hợp lệ")
+    meta = message.get("file_metadata")
+    sender_id = message.get("sender_id")
+    if not isinstance(meta, dict) or not isinstance(sender_id, str) or not sender_id.strip():
+        raise ValueError("Thông báo tệp thiếu người gửi hoặc metadata")
+    group_id = message.get("group_id")
+    if message["type"] == TYPE_GROUP_FILE_ANNOUNCE:
+        if not isinstance(group_id, str) or not group_id.strip():
+            raise ValueError("Thông báo tệp nhóm cần group_id")
+    elif group_id is not None:
+        raise ValueError("Thông báo tệp riêng không có group_id")
+    if meta.get("sender_id") != sender_id or meta.get("group_id") != group_id:
+        raise ValueError("Người gửi hoặc group_id trong metadata không khớp")
+
+    transfer_id, digest = meta.get("transfer_id"), meta.get("sha256")
+    if not isinstance(transfer_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", transfer_id):
+        raise ValueError("transfer_id không hợp lệ")
+    if not isinstance(digest, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", digest):
+        raise ValueError("SHA-256 không hợp lệ")
+    name = meta.get("file_name")
+    if (not isinstance(name, str) or not name or name.endswith((".", " "))
+            or any(ch in '<>:"/\\|?*' or not ch.isprintable() for ch in name)
+            or PureWindowsPath(name).is_reserved()):
+        raise ValueError("Tên tệp phải là tên đơn hợp lệ, không chứa đường dẫn")
+    size, port = meta.get("file_size"), meta.get("sender_port")
+    if type(size) is not int or size < 0 or type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("Kích thước tệp hoặc cổng tải không hợp lệ")
+    ip = meta.get("sender_ip")
+    if not isinstance(ip, str):
+        raise ValueError("Địa chỉ tải phải là IPv4")
+    address = ipaddress.IPv4Address(ip)
+    if address.is_unspecified or address.is_multicast or ip == "255.255.255.255":
+        raise ValueError("Địa chỉ tải phải là IPv4 unicast")
+    if not isinstance(meta.get("description", ""), str):
+        raise ValueError("Mô tả tệp phải là chuỗi")
+    return message
+
+
+def describe_file(metadata: dict) -> str:
+    """Tạo dòng lịch sử từ metadata tệp đã hợp lệ."""
+    return f"[TỆP] {metadata['file_name']} ({metadata['file_size']:,} byte)"
 
 
 def build_group_message(message_type: str, group_id: str,

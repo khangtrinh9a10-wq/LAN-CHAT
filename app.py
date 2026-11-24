@@ -1,6 +1,8 @@
 """Điều phối UDP discovery và một phòng chat TCP hai chiều."""
 
 import argparse
+from contextlib import nullcontext
+from pathlib import Path
 import queue
 import shlex
 import socket
@@ -9,9 +11,10 @@ import threading
 import uuid
 
 from config import BROADCAST_IP, DEFAULT_TCP_PORT
+from file_transfer import FileTransferError, FileTransferManager, format_bytes, format_progress_bar
 from peer_registry import PeerRegistry
 from protocol import (TYPE_CHAT, TYPE_CHAT_ACCEPT, TYPE_CHAT_CLOSE,
-                      TYPE_CHAT_OPEN, TYPE_CHAT_REJECT, build_chat_control,
+                      TYPE_CHAT_OPEN, TYPE_CHAT_REJECT, TYPE_FILE_ANNOUNCE, build_chat_control,
                       build_chat_message, recv_frame, validate_tcp_message)
 from tcp_transport import (ChatSession, accept_loop, close_connection,
                            connect_to_peer, create_tcp_listener, receive_loop,
@@ -76,7 +79,8 @@ class ChatApp:
     """Cả hai: một peer có thể mở hoặc nhận phòng chat 1–1."""
 
     def __init__(self, name: str, port: int = DEFAULT_TCP_PORT,
-                 broadcast_ip: str = BROADCAST_IP, udp_port: int | None = None) -> None:
+                 broadcast_ip: str = BROADCAST_IP, udp_port: int | None = None,
+                 *, downloads_dir: str = "downloads") -> None:
         """Cả hai: tạo danh tính, registry và trạng thái kết nối."""
         self.peer_id = uuid.uuid4().hex
         self.name = name
@@ -92,6 +96,8 @@ class ChatApp:
         )
         self.group_manager = GroupChatManager(self.peer_id, self.registry,
                                               self._on_group_event)
+        # Địa chỉ chia sẻ được lấy từ socket chat của phiên hoặc phòng đã chọn.
+        self.file_manager = FileTransferManager(self.peer_id, "0.0.0.0", downloads_dir)
         self._active_group_id: str | None = None
         self._group_unread_counts: dict[str, int] = {}
         self._group_history_archive: dict[str, dict] = {}
@@ -110,7 +116,6 @@ class ChatApp:
         self._pending_incoming = False
         self._incoming_ready = threading.Event()
         self._connections_lock = threading.Lock()
-        self._print_lock = threading.Lock()
         self._threads: list[threading.Thread] = []
 
     def start(self) -> None:
@@ -130,6 +135,7 @@ class ChatApp:
     def stop(self) -> None:
         """Cả hai: dừng discovery, đóng socket và chờ các luồng kết thúc."""
         self._stop.set()
+        self.file_manager.close()
         self.discovery.stop()
         self.group_manager.stop()
         if self._listener is not None:
@@ -153,11 +159,15 @@ class ChatApp:
             if worker is not threading.current_thread():
                 worker.join(timeout=HANDSHAKE_TIMEOUT + 1)
 
-    def _start_worker(self, worker: threading.Thread) -> None:
+    def _start_worker(self, worker: threading.Thread) -> bool:
         """Cả hai: lưu và chạy thread để có thể dọn khi thoát."""
         with self._connections_lock:
+            if self._stop.is_set():
+                return False
+            self._threads[:] = [thread for thread in self._threads if thread.is_alive()]
             self._threads.append(worker)
-        worker.start()
+            worker.start()
+            return True
 
     def _on_connection(self, conn: socket.socket, address: tuple) -> None:
         """Server: giao bắt tay của socket mới cho một thread riêng."""
@@ -166,7 +176,10 @@ class ChatApp:
         worker = threading.Thread(target=self._incoming_handshake,
                                   args=(conn, address), name="TCP-handshake",
                                   daemon=True)
-        self._start_worker(worker)
+        if not self._start_worker(worker):
+            with self._connections_lock:
+                self._connections.discard(conn)
+            close_connection(conn)
 
     def _incoming_handshake(self, conn: socket.socket, address: tuple) -> None:
         """Server: nhận CHAT_OPEN và gắn socket được accept với peer."""
@@ -285,7 +298,7 @@ class ChatApp:
                     for m in history:
                         sender = "Tôi" if m.get("is_me") else m.get("sender_name", m.get("sender_id"))
                         prefix = "[HỆ THỐNG]" if m.get("kind") == "system" else f"[{sender}]"
-                        self._print(f"  {prefix}: {m['content']}")
+                        self._print(f"  {prefix}: {self.chat_manager.history_content(m)}")
                 return
 
             if self._pending_outgoing or self._pending_incoming:
@@ -402,12 +415,20 @@ class ChatApp:
                 session.peer_id, f"Lỗi nhận tin: {message['content']}"
             )
             self._print(f"[TCP] Lỗi nhận tin: {message['content']}")
+        elif message["type"] == TYPE_FILE_ANNOUNCE:
+            metadata = dict(message["file_metadata"], sender_ip=session.conn.getpeername()[0])
+            sender_name = self._peer_name(session.peer_id)
+            if self.chat_manager.record_private_file(session.peer_id, metadata, sender_name):
+                unread = self.chat_manager.get_unread_count(session.peer_id)
+                self._receive_file(metadata, sender_name, unread)
         elif message["type"] == TYPE_CHAT:
-            self.chat_manager.on_message_received(
+            record = self.chat_manager.on_message_received(
                 message,
                 source_peer_id=session.peer_id,
                 sender_name=self._peer_name(session.peer_id),
             )
+            if record is None:
+                return
             # Kiểm tra xem người dùng hiện tại có đang mở phòng chat này không
             is_active = (self.chat_manager.get_active_conversation() == session.peer_id)
             if is_active:
@@ -418,6 +439,91 @@ class ChatApp:
                     f"\n[THÔNG BÁO] {self._peer_name(session.peer_id)} vừa gửi tin nhắn "
                     f"(Chưa đọc: {unread}). Dùng /chat {session.peer_id} để vào xem."
                 )
+
+    def share_file(self, path: str, *, group: bool = False) -> threading.Thread:
+        """Chụp đích hiện tại rồi chuẩn bị và chia sẻ tệp trên luồng nền."""
+        with self._connections_lock:
+            group_id = self._active_group_id
+            session = self._active_session
+            if self._stop.is_set():
+                raise ValueError("Ứng dụng đang dừng")
+            if group and group_id is None:
+                raise ValueError("Chưa mở phòng nhóm")
+            if not group and (group_id is not None or session is None
+                              or self.chat_manager.get_active_conversation() != session.peer_id):
+                raise ValueError("Mở chat riêng bằng /chat hoặc dùng /group sendfile trong nhóm")
+        worker = threading.Thread(target=self._share_file, args=(path, group_id, session),
+                                  name="File-Share", daemon=True)
+        if not self._start_worker(worker):
+            raise ValueError("Ứng dụng đang dừng")
+        return worker
+
+    def _share_file(self, path: str, group_id: str | None, session: ChatSession | None) -> None:
+        """Băm tệp, mở FileServer nếu cần và gửi frame metadata tới đích."""
+        metadata = None
+        try:
+            if group_id is not None:
+                sender_ip = self.group_manager.file_sender_ip(group_id)
+            else:
+                sender_ip = session.conn.getsockname()[0]
+            message = self.file_manager.prepare_file_announcement(path, group_id, sender_ip=sender_ip)
+            metadata = message["file_metadata"]
+            if self._stop.is_set():
+                raise FileTransferError("Ứng dụng đang dừng")
+            if group_id is not None:
+                self.group_manager.send_file_announcement(message)
+            else:
+                try:
+                    session.send(message)
+                except OSError:
+                    session.close()
+                    raise
+                self.chat_manager.record_private_file(session.peer_id, metadata, self.name, outgoing=True)
+            key = (self.peer_id, metadata["transfer_id"])
+            self.chat_manager.set_file_status(key, "Đã chia sẻ")
+            self._file_event("FILE_SHARED", f"[FILE] Đã chia sẻ {metadata['file_name']}")
+        except (OSError, ValueError, FileTransferError) as exc:
+            if metadata is not None:
+                self.file_manager.server.unregister_file(metadata["transfer_id"])
+            self._file_event("FILE_ERROR", f"[FILE LỖI] {Path(path).name}: {exc}")
+
+    def _receive_file(self, metadata: dict, source: str, unread: int = 0) -> None:
+        """Khởi động lượt tải và chuyển trạng thái về Event Queue."""
+        key = (metadata["sender_id"], metadata["transfer_id"])
+        name = metadata["file_name"]
+        badge = f" (Chưa đọc: {unread})" if unread else ""
+        if self._stop.is_set() or not self.chat_manager.begin_file_download(key):
+            return
+        label = f"{name} [{metadata['transfer_id'][:8]}]"
+        self._file_event("FILE_RECEIVED",
+                         f"[FILE] {source} chia sẻ {label} ({format_bytes(metadata['file_size'])}){badge}. Đang tải.")
+        last_percent = 0
+
+        def progress(current: int, total: int) -> None:
+            nonlocal last_percent
+            percent = current * 100 // total if total else 100
+            if percent == 100 or percent >= last_percent + 10:
+                last_percent = percent
+                self._file_event("FILE_PROGRESS", f"[FILE] {label} {format_progress_bar(current, total)}")
+
+        def complete(saved_path: str) -> None:
+            self.chat_manager.set_file_status(key, "Đã tải")
+            self._file_event("FILE_COMPLETE", f"[FILE] Đã tải {label} → {saved_path}")
+
+        def error(exc: Exception) -> None:
+            self.chat_manager.set_file_status(key, "Tải lỗi")
+            self._file_event("FILE_ERROR", f"[FILE LỖI] {label}: {exc}")
+
+        try:
+            self.file_manager.fetch_file(metadata, on_progress=progress, on_complete=complete,
+                                         on_error=error)
+        except (OSError, ValueError, FileTransferError) as exc:
+            error(exc)
+
+    def _file_event(self, event: str, text: str) -> None:
+        """Đưa thông báo tệp tới giao diện mà không ghi lên dòng nhập."""
+        if not self._stop.is_set():
+            self.ui_queue.put({"event": event, "text": text})
 
     def leave(self, peer_id: str | None = None) -> None:
         """Cả hai: gửi CHAT_CLOSE rồi đóng phòng hiện tại hoặc peer_id chỉ định."""
@@ -522,7 +628,7 @@ class ChatApp:
         self._print(f"--- Lịch sử nhóm ({len(history)} tin) ---")
         for message in history:
             sender = "Tôi" if message["sender_id"] == self.peer_id else self._peer_name(message["sender_id"])
-            self._print(f"  [{sender}]: {message['content']}")
+            self._print(f"  [{sender}]: {self.chat_manager.history_content(message)}")
 
     def get_group_unread_count(self, group_ref: str) -> int:
         """Cả hai: lấy số tin chưa đọc của một phòng nhóm."""
@@ -581,14 +687,17 @@ class ChatApp:
             self._print(f"[GROUP] Phòng {room.name} đã đóng")
         elif event == "invited":
             self._print(f"[GROUP] Đã tham gia {room.name} ({room.group_id}); dùng /group open {room.group_id}")
-        elif event == "message" and detail is not None:
+        elif event in ("message", "file") and detail is not None:
+            unread = 0
             with self._connections_lock:
                 active = self._active_group_id == room.group_id
                 if not active:
                     unread = self._group_unread_counts.get(room.group_id, 0) + 1
                     self._group_unread_counts[room.group_id] = unread
             sender = self._peer_name(detail["sender_id"])
-            if active:
+            if event == "file":
+                self._receive_file(detail["file_metadata"], f"{sender} trong nhóm {room.name}", unread)
+            elif active:
                 self._print(f"\n[GROUP {room.name}] {sender}: {detail['content']}")
             else:
                 self._print(f"\n[GROUP] Tin mới trong {room.name} từ {sender} "
@@ -613,9 +722,8 @@ class ChatApp:
         self._print(f"[UDP] {peer['name']} ({peer['peer_id']}) status: {status}")
 
     def _print(self, message: str) -> None:
-        """Cả hai: tránh các thread in chồng dòng."""
-        with self._print_lock:
-            print(message, flush=True)
+        """Điều phối hiển thị các thông báo nền qua Event Queue."""
+        self.ui_queue.put({"event": "OUTPUT", "text": message})
 
 
 def main() -> None:
@@ -627,13 +735,58 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=DEFAULT_TCP_PORT)
     parser.add_argument("--broadcast", default=BROADCAST_IP)
     args = parser.parse_args()
+    terminal = nullcontext()
+    read_line = input
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        try:
+            from prompt_toolkit import PromptSession
+            from prompt_toolkit.patch_stdout import patch_stdout
+        except ImportError:
+            parser.exit(1, "Thiếu prompt_toolkit. Cài bằng: python -m pip install -r requirements.txt\n")
+        read_line = PromptSession().prompt
+        terminal = patch_stdout()
     app = ChatApp(args.name, args.port, args.broadcast)
+    with terminal:
+        output = threading.Thread(target=_consume_ui_events, args=(app.ui_queue,), name="CLI-output")
+        output.start()
+        try:
+            _run_console(app, read_line)
+        finally:
+            try:
+                app.stop()
+            finally:
+                app.ui_queue.put(None)
+                output.join()
+
+
+def _consume_ui_events(events: queue.Queue) -> None:
+    """In sự kiện hiển thị. prompt_toolkit giữ dòng đang nhập khi in nền."""
+    while (event := events.get()) is not None:
+        if "text" in event:
+            print(event["text"], flush=True)
+
+
+def _file_path(argument: str) -> str:
+    """Đọc cả phần đường dẫn, giữ dấu cách và dấu gạch chéo Windows."""
+    path = argument.strip()
+    if path.startswith(('"', "'")):
+        if len(path) < 2 or path[-1] != path[0]:
+            raise ValueError("Đường dẫn thiếu dấu ngoặc đóng")
+        path = path[1:-1]
+    if not path:
+        raise ValueError("Nhập đường dẫn tệp sau /sendfile hoặc /group sendfile")
+    return path
+
+
+def _run_console(app: ChatApp, read_line) -> None:
+    """Chạy vòng nhập lệnh và chuyển thao tác tới ChatApp."""
+    emit = app._print
     try:
         app.start()
-        print(f"Đang chạy: {args.name}, TCP {args.port}, ID {app.peer_id}")
-        print("Lệnh: /list, /chat <peer_id>, /group, /back, /leave, /history, /status, /help, /quit")
+        emit(f"Đang chạy: {app.name}, TCP {app.port}, ID {app.peer_id}")
+        emit("Lệnh: /list, /chat <peer_id>, /sendfile <path>, /group, /back, /leave, /history, /status, /help, /quit")
         while True:
-            line = input("> ").strip()
+            line = read_line("> ").strip()
             if not line:
                 continue
             if line == "/quit":
@@ -644,14 +797,21 @@ def main() -> None:
                     for peer in peers:
                         unread = app.chat_manager.get_unread_count(peer["peer_id"])
                         unread_badge = f" [Mới: {unread}]" if unread > 0 else ""
-                        print(f"{peer['peer_id']}  {peer['name']}  "
+                        emit(f"{peer['peer_id']}  {peer['name']}  "
                               f"{peer['ip']}:{peer['tcp_port']}  {peer['status']}{unread_badge}")
                     if not peers:
-                        print("Chưa tìm thấy peer")
+                        emit("Chưa tìm thấy peer")
                 elif line.startswith("/chat "):
                     target = line[6:].strip()
                     app.select_peer(target)
+                elif line == "/sendfile" or line.startswith("/sendfile "):
+                    app.share_file(_file_path(line[len("/sendfile"):]))
                 elif line == "/group" or line.startswith("/group "):
+                    file_parts = line.split(maxsplit=2)
+                    if file_parts[1:2] == ["sendfile"]:
+                        app.share_file(_file_path(file_parts[2] if len(file_parts) == 3 else ""),
+                                       group=True)
+                        continue
                     parts = shlex.split(line)
                     action = parts[1] if len(parts) > 1 else "help"
                     if action == "create" and len(parts) >= 5:
@@ -661,15 +821,15 @@ def main() -> None:
                         for room in rooms:
                             unread = app.get_group_unread_count(room["group_id"])
                             unread_badge = f" [Mới: {unread}]" if unread else ""
-                            print(f"{room['group_id']}  {room['name']}  "
+                            emit(f"{room['group_id']}  {room['name']}  "
                                   f"({len(room['members'])} thành viên){unread_badge}")
                         if not rooms:
-                            print("Chưa có phòng nhóm")
+                            emit("Chưa có phòng nhóm")
                     elif action == "open" and len(parts) == 3:
                         app.open_group(parts[2])
                     elif action == "history" and len(parts) <= 3:
                         name, history = app.get_group_history(parts[2] if len(parts) == 3 else None)
-                        print(f"[GROUP] {name}")
+                        emit(f"[GROUP] {name}")
                         app._print_group_history(history)
                     elif action == "members" and len(parts) <= 3:
                         group_id = parts[2] if len(parts) == 3 else app.get_active_group()
@@ -678,28 +838,28 @@ def main() -> None:
                         room = app.group_manager.get_room(group_id) if group_id else None
                         if room is None:
                             raise ValueError("Chưa chọn phòng nhóm")
-                        print("Thành viên:", ", ".join(
+                        emit("Thành viên: " + ", ".join(
                             app._peer_name(pid) for pid in room.snapshot()["members"]))
                     elif action == "leave" and len(parts) <= 3:
                         app.leave_group(parts[2] if len(parts) == 3 else None)
                     elif action == "back" and len(parts) == 2:
                         app.back_group()
-                        print("Đã về sảnh; phòng nhóm vẫn kết nối")
+                        emit("Đã về sảnh; phòng nhóm vẫn kết nối")
                     else:
-                        print('Nhóm: /group create "Tên nhóm" <peer_id1> <peer_id2> [...], '
+                        emit('Nhóm: /group create "Tên nhóm" <peer_id1> <peer_id2> [...], '
                               '/group list, /group open <group_id|tên>, /group history [group_id|tên], '
                               '/group members [group_id|tên], '
-                              '/group back, /group leave [group_id|tên]')
+                              '/group sendfile <path>, /group back, /group leave [group_id|tên]')
                 elif line == "/back":
                     if app.get_active_group():
                         app.back_group()
-                        print("[GROUP] Đã về sảnh; phòng nhóm vẫn kết nối")
+                        emit("[GROUP] Đã về sảnh; phòng nhóm vẫn kết nối")
                     else:
                         prev_id = app.back()
                         if prev_id:
-                            print(f"[TCP] Đã quay về màn hình ngoài (sảnh chờ). Kết nối với {app._peer_name(prev_id)} vẫn được duy trì.")
+                            emit(f"[TCP] Đã quay về màn hình ngoài (sảnh chờ). Kết nối với {app._peer_name(prev_id)} vẫn được duy trì.")
                         else:
-                            print("Bạn đang ở màn hình ngoài rồi.")
+                            emit("Bạn đang ở màn hình ngoài rồi.")
                 elif line.startswith("/leave"):
                     parts = line.split(maxsplit=1)
                     target = parts[1].strip() if len(parts) > 1 else None
@@ -711,33 +871,31 @@ def main() -> None:
                         target = app.chat_manager.get_active_conversation()
                     if target:
                         hist = app.chat_manager.get_history(target)
-                        print(f"--- Lịch sử với {app._peer_name(target)} ({len(hist)} tin) ---")
+                        emit(f"--- Lịch sử với {app._peer_name(target)} ({len(hist)} tin) ---")
                         for m in hist:
                             sender = "Tôi" if m.get("is_me") else m.get("sender_name", m.get("sender_id"))
                             prefix = "[HỆ THỐNG]" if m.get("kind") == "system" else f"[{sender}]"
-                            print(f"  {prefix}: {m['content']}")
+                            emit(f"  {prefix}: {app.chat_manager.history_content(m)}")
                     else:
-                        print("Chưa chọn phòng chat nào; dùng /history <peer_id> hoặc /chat <peer_id>")
+                        emit("Chưa chọn phòng chat nào; dùng /history <peer_id> hoặc /chat <peer_id>")
                 elif line.startswith("/status "):
                     app.discovery.set_status(line[8:].strip())
                 elif line == "/help":
-                    print("/list, /chat <peer_id>, /back, /leave [peer_id], /history [peer_id], "
+                    emit("/list, /chat <peer_id>, /sendfile <path>, /back, /leave [peer_id], /history [peer_id], "
                           "/status <online|away>, /group (xem lệnh nhóm), /quit")
                 elif line.startswith("/"):
-                    print("Lệnh không hợp lệ; dùng /help")
+                    emit("Lệnh không hợp lệ; dùng /help")
                 else:
                     if app.get_active_group():
                         app.send_group_chat(line)
                     else:
                         app.send_chat(line)
             except (OSError, ValueError, EOFError) as exc:
-                print(f"[LỖI] {exc}")
+                emit(f"[LỖI] {exc}")
     except (KeyboardInterrupt, EOFError):
         pass
     except (OSError, ValueError) as exc:
-        print(f"[LỖI KHỞI ĐỘNG] {exc}")
-    finally:
-        app.stop()
+        emit(f"[LỖI KHỞI ĐỘNG] {exc}")
 
 
 if __name__ == "__main__":

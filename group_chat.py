@@ -9,8 +9,8 @@ from typing import Callable
 from peer_registry import PeerRegistry
 from protocol import (GROUP_MESSAGE_TYPES, TYPE_GROUP_CHAT, TYPE_GROUP_CLOSE, TYPE_GROUP_DECLINE,
                       TYPE_GROUP_INVITE, TYPE_GROUP_JOIN, TYPE_GROUP_LEAVE,
-                      TYPE_GROUP_MEMBERS, build_group_message, recv_frame,
-                      validate_tcp_message)
+                      TYPE_GROUP_MEMBERS, TYPE_GROUP_FILE_ANNOUNCE, build_group_message,
+                      describe_file, recv_frame, validate_file_announcement, validate_tcp_message)
 from tcp_transport import close_connection, connect_to_peer, send_message
 
 GROUP_HANDSHAKE_TIMEOUT = 5.0
@@ -51,6 +51,7 @@ class GroupRoom:
     members: set[str] = field(default_factory=set)
     history: list[dict] = field(default_factory=list)
     seen_ids: set[str] = field(default_factory=set)
+    seen_files: set[tuple[str, str]] = field(default_factory=set)
     lock: threading.RLock = field(default_factory=threading.RLock)
 
     @property
@@ -215,16 +216,42 @@ class GroupChatManager:
         return message
 
     def _fan_out(self, room: GroupRoom, message: dict,
-                 exclude_peer: str | None = None) -> None:
+                 exclude_peer: str | None = None) -> int:
         """Host: gửi một frame cho từng link; member chỉ gửi cho host."""
         with room.lock:
             links = [link for peer_id, link in room.links.items()
                      if peer_id != exclude_peer]
+        sent = 0
         for link in links:
             try:
                 link.send(message)
+                sent += 1
             except OSError:
                 self._drop_link(room, link)
+        return sent
+
+    def file_sender_ip(self, group_id: str) -> str:
+        """Lấy IPv4 của giao diện đang dùng để kết nối với nhóm."""
+        room = self.get_room(group_id)
+        if room is None:
+            raise ValueError("Không tìm thấy phòng nhóm")
+        with room.lock:
+            link = next((link for link in room.links.values() if not link.closed.is_set()), None)
+        if link is None:
+            raise OSError("Nhóm không còn kết nối để chia sẻ tệp")
+        return link.conn.getsockname()[0]
+
+    def send_file_announcement(self, message: dict) -> None:
+        """Gửi metadata qua các link nhóm và ghi lịch sử khi đã gửi được."""
+        validate_file_announcement(message)
+        if message["type"] != TYPE_GROUP_FILE_ANNOUNCE or message["sender_id"] != self.self_id:
+            raise ValueError("Thông báo chia sẻ tệp nhóm không hợp lệ")
+        room = self.get_room(message["group_id"])
+        if room is None:
+            raise ValueError("Phòng nhóm đã đóng")
+        if not self._fan_out(room, message):
+            raise OSError("Không gửi được thông báo tệp tới nhóm")
+        self._record(room, message)
 
     def _broadcast_members(self, room: GroupRoom) -> None:
         """Host: công bố danh sách thành viên mới cho cả nhóm."""
@@ -238,6 +265,16 @@ class GroupChatManager:
     def _record(self, room: GroupRoom, message: dict) -> bool:
         """Lưu một tin theo msg_id, bỏ qua bản sao nhận lặp."""
         with room.lock:
+            if message["type"] == TYPE_GROUP_FILE_ANNOUNCE:
+                metadata = message["file_metadata"]
+                key = (message["sender_id"], metadata["transfer_id"])
+                if key in room.seen_files:
+                    return False
+                room.seen_files.add(key)
+                room.history.append({"type": TYPE_GROUP_FILE_ANNOUNCE,
+                                     "sender_id": key[0], "transfer_id": key[1],
+                                     "content": describe_file(metadata)})
+                return True
             if message["msg_id"] in room.seen_ids:
                 return False
             room.seen_ids.add(message["msg_id"])
@@ -280,14 +317,19 @@ class GroupChatManager:
                         message: dict) -> bool:
         """Xác minh người gửi, lưu CHAT và chuyển tiếp khi là host."""
         message_type = message["type"]
-        if message_type == TYPE_GROUP_CHAT:
+        if message_type in (TYPE_GROUP_CHAT, TYPE_GROUP_FILE_ANNOUNCE):
             sender_id = message["sender_id"]
             if room.is_host and sender_id != link.peer_id:
                 raise ValueError("sender_id không khớp kết nối thành viên")
             if not room.is_host and link.peer_id != room.host_id:
                 raise ValueError("Tin nhóm không đến từ host")
+            is_file = message_type == TYPE_GROUP_FILE_ANNOUNCE
+            if is_file and room.is_host:
+                # Host dùng IP thật của kết nối gửi lời mời chia sẻ.
+                metadata = dict(message["file_metadata"], sender_ip=link.conn.getpeername()[0])
+                message = dict(message, file_metadata=metadata)
             if self._record(room, message):
-                self._notify("message", room, message)
+                self._notify("file" if is_file else "message", room, message)
                 if room.is_host:
                     self._fan_out(room, message, exclude_peer=link.peer_id)
         elif message_type == TYPE_GROUP_MEMBERS and not room.is_host:
