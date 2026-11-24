@@ -733,7 +733,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="LAN Chat: UDP discovery và TCP chat")
     parser.add_argument("--name", required=True)
     parser.add_argument("--port", type=int, default=DEFAULT_TCP_PORT)
-    parser.add_argument("--broadcast", default=BROADCAST_IP)
+    parser.add_argument("--broadcast", default=BROADCAST_IP,
+                        help="auto: tự tính từ card LAN, hoặc nhập IPv4 broadcast cụ thể")
     args = parser.parse_args()
     terminal = nullcontext()
     read_line = input
@@ -783,6 +784,7 @@ def _run_console(app: ChatApp, read_line) -> None:
     emit = app._print
     try:
         app.start()
+        emit(f"[UDP] Broadcast {app.discovery.broadcast_ip}:{app.discovery.udp_port}")
         emit(f"Đang chạy: {app.name}, TCP {app.port}, ID {app.peer_id}")
         emit("Lệnh: /list, /chat <peer_id>, /sendfile <path>, /group, /back, /leave, /history, /status, /help, /quit")
         while True:

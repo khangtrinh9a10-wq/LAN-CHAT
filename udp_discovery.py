@@ -2,11 +2,13 @@
 
 import socket
 import threading
+from ipaddress import IPv4Address
 from typing import Callable
 
 from config import (BROADCAST_IP, BUFFER_SIZE, DISCOVERY_INTERVAL,
                     PEER_TIMEOUT, UDP_PORT)
 from peer_registry import PeerRegistry
+from network_config import detect_lan_interface
 from protocol import decode_discovery_hello, encode_discovery_hello
 
 
@@ -30,6 +32,8 @@ class UDPDiscovery:
         self.tcp_port = tcp_port
         self.registry = registry
         self.broadcast_ip = broadcast_ip
+        self._broadcast_setting = broadcast_ip
+        self._source_ip = ""
         self.udp_port = udp_port
         self.on_peer_event = on_peer_event
 
@@ -44,6 +48,13 @@ class UDPDiscovery:
         """Bind UDP trước, rồi khởi động thread nhận và phát HELLO."""
         if self._listener_thread and self._listener_thread.is_alive():
             return
+
+        if self._broadcast_setting == "auto":
+            interface = detect_lan_interface()
+            self.broadcast_ip = str(interface.network.broadcast_address)
+            self._source_ip = str(interface.ip)
+        else:
+            self.broadcast_ip = str(IPv4Address(self._broadcast_setting))
 
         listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
@@ -106,10 +117,11 @@ class UDPDiscovery:
     def _send_single_broadcast(self, sock: socket.socket | None = None) -> None:
         """Gửi một UDP datagram HELLO tới địa chỉ broadcast LAN."""
         own_socket = sock is None
-        if own_socket:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         try:
+            if own_socket:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                sock.bind((self._source_ip, 0))
             # Mã hóa chuẩn hóa qua protocol.encode_discovery_hello
             data = encode_discovery_hello(
                 self.peer_id,
@@ -132,6 +144,7 @@ class UDPDiscovery:
         """Phát HELLO ngay khi khởi động và lặp lại định kỳ theo DISCOVERY_INTERVAL."""
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.bind((self._source_ip, 0))
             self._send_single_broadcast(sock)
             while not self._stop_event.wait(DISCOVERY_INTERVAL):
                 self._send_single_broadcast(sock)

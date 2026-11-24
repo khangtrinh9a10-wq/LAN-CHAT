@@ -14,8 +14,9 @@ DEFAULT_TCP_PORT = 5001
 # Các peer khác vẫn phải kết nối bằng IP LAN thực tế của máy này.
 TCP_BIND_IP = "0.0.0.0"
 
-# Địa chỉ Broadcast IPv4; một số mạng LAN cần địa chỉ Broadcast riêng.
-BROADCAST_IP = "255.255.255.255"
+# Tự tính broadcast từ IPv4/subnet card LAN khi khởi động discovery.
+# Có thể thay bằng IPv4 cụ thể hoặc truyền --broadcast khi chạy.
+BROADCAST_IP = "auto"
 
 # Chu kỳ gửi thông báo HELLO và thời gian chờ peer, tính bằng giây.
 DISCOVERY_INTERVAL = 3

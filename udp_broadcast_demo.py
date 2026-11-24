@@ -6,6 +6,7 @@ import uuid
 
 from config import BROADCAST_IP, BUFFER_SIZE, DEFAULT_TCP_PORT, UDP_PORT
 from protocol import decode_discovery_hello, encode_discovery_hello
+from network_config import detect_lan_interface
 
 
 def send_demo_hello(name: str, tcp_port: int,
@@ -14,6 +15,10 @@ def send_demo_hello(name: str, tcp_port: int,
     data = encode_discovery_hello(uuid.uuid4().hex, name, tcp_port)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        if broadcast_ip == "auto":
+            interface = detect_lan_interface()
+            broadcast_ip = str(interface.network.broadcast_address)
+            sock.bind((str(interface.ip), 0))
         sock.sendto(data, (broadcast_ip, UDP_PORT))
     print(f"Đã phát HELLO tới {broadcast_ip}:{UDP_PORT}")
 
