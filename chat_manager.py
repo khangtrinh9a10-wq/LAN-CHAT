@@ -88,7 +88,7 @@ class ChatManager:
         self._seen_msg_ids.append(msg_id)
         self._seen_msg_set.add(msg_id)
 
-    def open_conversation(self, conversation_id: str) -> list[dict]:
+    def open_conversation(self, conversation_id: str, *, include_history: bool = True) -> list[dict]:
         """Đặt hội thoại đang mở, reset unread về 0 và trả về bản sao lịch sử.
         
         Đẩy 2 sự kiện CONVERSATION_OPENED và UNREAD_UPDATED vào event_queue.
@@ -99,7 +99,9 @@ class ChatManager:
         with self._lock:
             self._active_conversation_id = conversation_id
             self._unread_counts[conversation_id] = 0
-            history_copy = [dict(m) for m in self._histories.get(conversation_id, [])]
+            # GUI chỉ đổi trạng thái đọc; lịch sử được lấy trên snapshot worker.
+            history_copy = ([dict(m) for m in self._histories.get(conversation_id, [])]
+                            if include_history else [])
 
             self._push_event({
                 "event": "CONVERSATION_OPENED",

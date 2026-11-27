@@ -111,7 +111,7 @@ class PrivateChatTests(unittest.TestCase):
         self.assertTrue(left.closed)
         self.assertTrue(right.closed)
 
-    def test_busy_peer_rejects_second_chat(self) -> None:
+    def test_active_peer_accepts_second_chat_in_background(self) -> None:
         left, right = socket_pair()
 
         def connect_a(ip, port):
@@ -132,10 +132,18 @@ class PrivateChatTests(unittest.TestCase):
                 return third
 
             with patch("app.connect_to_peer", side_effect=connect_c):
-                with self.assertRaisesRegex(ValueError, "từ chối"):
-                    c.select_peer(self.b.peer_id)
-            self.assertIsNone(c._active_session)
+                c.select_peer(self.b.peer_id)
+            wait_until(lambda: len(self.b.connected_peer_ids()) == 2)
+            self.assertEqual(c._active_session.peer_id, self.b.peer_id)
             self.assertEqual(self.b._active_session.peer_id, self.a.peer_id)
+            c.send_chat("Tin nền từ Chi")
+            wait_until(lambda: self.b.chat_manager.get_unread_count(c.peer_id) == 1)
+            self.b.select_peer(c.peer_id)
+            self.b.send_chat("Chào Chi")
+            wait_until(lambda: any(m["content"] == "Chào Chi"
+                                   for m in c.chat_manager.get_history(self.b.peer_id)))
+            self.assertEqual(self.b.chat_manager.get_unread_count(c.peer_id), 0)
+            self.assertEqual(len(self.b.connected_peer_ids()), 2)
         finally:
             c.stop()
 

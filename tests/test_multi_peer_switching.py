@@ -5,6 +5,7 @@ và duy trì kết nối nền (background TCP connection) sau khi dùng /back.
 import os
 import sys
 import time
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -124,6 +125,85 @@ class MultiPeerSwitchingTests(unittest.TestCase):
             self.assertEqual(self.alice._active_session.peer_id, self.lam.peer_id)
             self.assertIn(self.khang.peer_id, self.alice._sessions)
             self.assertIn(self.lam.peer_id, self.alice._sessions)
+
+    def test_parallel_incoming_sessions_keep_the_view_and_unread_separate(self):
+        """Hai peer bắt tay cùng lúc; chỉ hội thoại đang xem được đánh dấu đã đọc."""
+        from protocol import TYPE_CHAT_ACCEPT
+        from tcp_transport import send_message
+
+        self.alice.focus_private(self.khang.peer_id)
+        accepts = threading.Barrier(2)
+        errors = []
+
+        def connect(_ip, _port):
+            left, right = socket_pair()
+            self.alice._on_connection(right, ("127.0.0.1", 0))
+            return left
+
+        def send(conn, message):
+            if message["type"] == TYPE_CHAT_ACCEPT:
+                accepts.wait(2)
+            send_message(conn, message)
+
+        def open_chat(peer):
+            try:
+                peer.select_peer(self.alice.peer_id)
+            except Exception as exc:
+                errors.append(exc)
+
+        with patch("app.connect_to_peer", side_effect=connect), patch("app.send_message", side_effect=send):
+            workers = [threading.Thread(target=open_chat, args=(peer,)) for peer in (self.khang, self.lam)]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join(3)
+            self.assertFalse(any(worker.is_alive() for worker in workers))
+        self.assertEqual(errors, [])
+        self.assertEqual(self.alice.connected_peer_ids(), {self.khang.peer_id, self.lam.peer_id})
+        self.assertEqual(self.alice.chat_manager.get_active_conversation(), self.khang.peer_id)
+        self.assertEqual(self.alice._active_session.peer_id, self.khang.peer_id)
+        self.khang.send_chat("Tin đang xem")
+        self.lam.send_chat("Tin nền")
+        wait_until(lambda: self.alice.chat_manager.get_history(self.khang.peer_id)
+                   and self.alice.chat_manager.get_history(self.lam.peer_id))
+        self.assertEqual(self.alice.chat_manager.get_unread_count(self.khang.peer_id), 0)
+        self.assertEqual(self.alice.chat_manager.get_unread_count(self.lam.peer_id), 1)
+
+    def test_incoming_other_peer_is_accepted_while_outgoing_is_pending(self):
+        """Bắt tay tới Lâm không chặn Khang kết nối vào Alice."""
+        waiting, release = threading.Event(), threading.Event()
+        errors = []
+
+        def connect(_ip, port):
+            left, right = socket_pair()
+            if port == self.lam.port:
+                waiting.set()
+                if not release.wait(2):
+                    raise TimeoutError("Chờ Khang kết nối")
+                self.lam._on_connection(right, ("127.0.0.1", self.alice.port))
+            else:
+                self.alice._on_connection(right, ("127.0.0.1", self.khang.port))
+            return left
+
+        def outgoing():
+            try:
+                self.alice.select_peer(self.lam.peer_id)
+            except Exception as exc:
+                errors.append(exc)
+
+        with patch("app.connect_to_peer", side_effect=connect):
+            worker = threading.Thread(target=outgoing)
+            worker.start()
+            try:
+                self.assertTrue(waiting.wait(2))
+                self.khang.select_peer(self.alice.peer_id)
+            finally:
+                release.set()
+                worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(self.alice.connected_peer_ids(), {self.khang.peer_id, self.lam.peer_id})
+        self.assertEqual(self.alice.chat_manager.get_active_conversation(), self.lam.peer_id)
 
 
 if __name__ == "__main__":

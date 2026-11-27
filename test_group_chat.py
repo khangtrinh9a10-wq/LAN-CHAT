@@ -129,6 +129,118 @@ class GroupChatTests(unittest.TestCase):
         self.assertEqual(self.binh.chat_manager.get_history(self.an.peer_id)[-1]["content"],
                          "Tin riêng")
 
+    def _invite_chi(self, group_id):
+        def connect(_ip, _port):
+            left, right = socket_pair()
+            self.chi._on_connection(right, ("127.0.0.1", self.an.port))
+            return left
+        with patch("group_chat.connect_to_peer", side_effect=connect):
+            self.an.group_manager.invite_peers(group_id, [self.chi.peer_id])
+            wait_until(lambda: self.chi.group_manager.get_room(group_id) is not None
+                       and self.chi.group_manager.get_room(group_id).history_synced)
+            wait_until(lambda: self.chi.peer_id not in self.an.group_manager.get_room(group_id).pending_invites)
+
+    @staticmethod
+    def _events(app):
+        with app.ui_queue.mutex:
+            return list(app.ui_queue.queue)
+
+    def test_late_join_receives_old_text_and_file_history_without_unread_or_download(self):
+        from protocol import build_file_announcement
+        self.chi.group_manager.invite_decision = lambda _: "declined"
+        group_id = self._create_partial_group()
+        self.chi.group_manager.invite_decision = None
+        for app in (self.binh, self.chi):
+            app.set_auto_download_files(False)
+        self.an.send_group_chat("Mình bàn bài trước nhé")
+        message = build_file_announcement({"transfer_id": "old-file", "sender_id": self.an.peer_id,
+                    "group_id": group_id, "file_name": "de-bai.txt", "file_size": 12,
+                    "sender_ip": "127.0.0.1", "sender_port": 5001, "sha256": "a" * 64})
+        self.an.group_manager.send_file_announcement(message)
+        self._invite_chi(group_id)
+        self.assertEqual(self.chi.get_group_history(group_id)[1], self.an.get_group_history(group_id)[1])
+        self.assertEqual(self.chi.get_group_unread_count(group_id), 0)
+        self.assertFalse(any(event["event"] in ("FILE_OFFER", "FILE_RECEIVED")
+                             for event in self._events(self.chi)))
+        self.assertEqual(len(self.chi.get_group_history(group_id)[1]), 2)
+
+    def _create_partial_group(self):
+        def connect(_ip, port):
+            left, right = socket_pair()
+            target = self.binh if port == self.binh.port else self.chi
+            target._on_connection(right, ("127.0.0.1", self.an.port))
+            return left
+        with patch("group_chat.connect_to_peer", side_effect=connect):
+            return self.an.create_group("Học nhóm", [self.binh.peer_id, self.chi.peer_id])
+
+    def test_rejoin_keeps_history_and_catches_up_without_duplicates(self):
+        group_id = self._create_group()
+        self.an.send_group_chat("Tin trước khi Chi rời")
+        wait_until(lambda: len(self.chi.get_group_history(group_id)[1]) == 1)
+        self.chi.open_group(group_id)
+        self.chi.send_group_chat("Mình ra một lát")
+        wait_until(lambda: len(self.an.get_group_history(group_id)[1]) == 2)
+        self.chi.leave_group(group_id)
+        wait_until(lambda: self.chi.peer_id not in self.an.group_manager.get_room(group_id).members)
+        before = self.chi.get_group_history(group_id)[1]
+        self.assertEqual(len(before), 2)
+        self.an.send_group_chat("Tin trong lúc Chi vắng mặt")
+        self._invite_chi(group_id)
+        history = self.chi.get_group_history(group_id)[1]
+        self.assertEqual(history, self.an.get_group_history(group_id)[1])
+        self.assertEqual(len(history), 3)
+        self.assertEqual(len({item["msg_id"] for item in history}), 3)
+        self.assertEqual(self.chi.get_group_unread_count(group_id), 0)
+
+    def test_live_messages_during_history_sync_are_kept_once_and_counted_unread(self):
+        self.chi.group_manager.invite_decision = lambda _: "declined"
+        group_id = self._create_partial_group()
+        self.chi.group_manager.invite_decision = None
+        self.an.send_group_chat("Tin lịch sử")
+        paused, release = threading.Event(), threading.Event()
+        original = self.an.group_manager._send_history
+
+        def sync(room, link, history):
+            paused.set()
+            if not release.wait(2):
+                raise TimeoutError("Chờ tin mới trong lúc đồng bộ")
+            original(room, link, history)
+
+        def connect(_ip, _port):
+            left, right = socket_pair()
+            self.chi._on_connection(right, ("127.0.0.1", self.an.port))
+            return left
+
+        with patch("group_chat.connect_to_peer", side_effect=connect), patch.object(
+            self.an.group_manager, "_send_history", side_effect=sync
+        ):
+            self.an.group_manager.invite_peers(group_id, [self.chi.peer_id])
+            try:
+                self.assertTrue(paused.wait(2))
+                self.an.send_group_chat("Tin trực tiếp 1")
+                self.an.send_group_chat("Tin trực tiếp 2")
+                wait_until(lambda: self.chi.get_group_unread_count(group_id) == 2)
+            finally:
+                release.set()
+            wait_until(lambda: self.chi.group_manager.get_room(group_id).history_synced)
+        history = self.chi.get_group_history(group_id)[1]
+        self.assertEqual([item["content"] for item in history],
+                         ["Tin lịch sử", "Tin trực tiếp 1", "Tin trực tiếp 2"])
+        self.assertEqual(self.chi.get_group_unread_count(group_id), 2)
+
+    def test_join_and_leave_notifications_reach_host_and_other_member_once(self):
+        group_id = self._create_group()
+        self.chi.leave_group(group_id)
+        for app in (self.an, self.binh):
+            wait_until(lambda app=app: any(event["event"] == "GROUP_EVENT" and event["action"] == "left"
+                       and event["detail"]["peer_id"] == self.chi.peer_id for event in self._events(app)))
+            matching = [event for event in self._events(app) if event["event"] == "GROUP_EVENT"
+                        and event["action"] == "left" and event["detail"]["peer_id"] == self.chi.peer_id]
+            self.assertEqual(len(matching), 1)
+        self._invite_chi(group_id)
+        wait_until(lambda: any(event["event"] == "GROUP_EVENT" and event["action"] == "joined"
+                   and event["detail"]["peer_id"] == self.chi.peer_id for event in self._events(self.binh)))
+
 
 if __name__ == "__main__":
     unittest.main()

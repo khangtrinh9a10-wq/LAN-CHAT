@@ -1,4 +1,4 @@
-"""Điều phối UDP discovery và một phòng chat TCP hai chiều."""
+"""Điều phối discovery, nhiều phiên TCP riêng và phòng nhóm."""
 
 import argparse
 from contextlib import nullcontext
@@ -9,6 +9,7 @@ import socket
 import sys
 import threading
 import uuid
+from typing import Callable
 
 from config import BROADCAST_IP, DEFAULT_TCP_PORT
 from file_transfer import FileTransferError, FileTransferManager, format_bytes, format_progress_bar
@@ -16,7 +17,8 @@ from peer_registry import PeerRegistry
 from protocol import (TYPE_CHAT, TYPE_CHAT_ACCEPT, TYPE_CHAT_CLOSE,
                       TYPE_CHAT_OPEN, TYPE_CHAT_REJECT, TYPE_FILE_ANNOUNCE, build_chat_control,
                       build_chat_message, recv_frame, validate_tcp_message)
-from tcp_transport import (ChatSession, accept_loop, close_connection,
+from tcp_transport import (TCP_CLOSE_GRACE, ChatSession, SendQueueFull, TCPHeartbeat, TCPWriter,
+                           accept_loop, close_connection,
                            connect_to_peer, create_tcp_listener, receive_loop,
                            send_message)
 from udp_discovery import UDPDiscovery
@@ -27,60 +29,13 @@ from protocol import TYPE_GROUP_INVITE
 HANDSHAKE_TIMEOUT = 5.0
 
 
-class SessionSender:
-    """Hàng đợi gửi (TX Queue) bất đồng bộ cho một phiên chat TCP Full-Duplex.
-    
-    Áp dụng nguyên lý Single-Writer: Một worker thread chuyên trách rút từng frame
-    từ tx_queue để gửi tuần tự qua socket, đảm bảo gửi Non-blocking O(1),
-    không làm đơ UI và hoàn toàn loại trừ nguy cơ đan xen byte (Frame Interleaving).
-    """
-
-    def __init__(self, session: ChatSession) -> None:
-        self.session = session
-        self.tx_queue: queue.Queue = queue.Queue()
-        self.stop_event = threading.Event()
-        self.thread = threading.Thread(
-            target=self._sender_loop,
-            daemon=True,
-            name=f"TCP-TX-{session.peer_id[:8]}",
-        )
-        self.thread.start()
-
-    def send(self, message: dict) -> None:
-        """Đẩy gói tin vào hàng đợi gửi TX (Non-blocking O(1)), UI không bao giờ bị đơ."""
-        if self.stop_event.is_set() or self.session.closed.is_set():
-            raise OSError("Phiên chat đã đóng")
-        self.tx_queue.put(message)
-
-    def _sender_loop(self) -> None:
-        """Worker thread chuyên trách rút gói tin trong tx_queue để gửi tuần tự."""
-        while not self.stop_event.is_set() and not self.session.closed.is_set():
-            try:
-                message = self.tx_queue.get(timeout=0.2)
-            except queue.Empty:
-                continue
-            if message is None:
-                break
-            try:
-                self.session.send(message)
-            except OSError:
-                break
-
-    def stop(self) -> None:
-        """Dừng luồng gửi và giải phóng queue."""
-        self.stop_event.set()
-        try:
-            self.tx_queue.put_nowait(None)
-        except Exception:
-            pass
-
-
 class ChatApp:
     """Cả hai: một peer có thể mở hoặc nhận phòng chat 1–1."""
 
     def __init__(self, name: str, port: int = DEFAULT_TCP_PORT,
                  broadcast_ip: str = BROADCAST_IP, udp_port: int | None = None,
-                 *, downloads_dir: str = "downloads") -> None:
+                 *, downloads_dir: str = "downloads", auto_download_files: bool = True,
+                 invite_decision: Callable[[dict], str | None] | None = None) -> None:
         """Cả hai: tạo danh tính, registry và trạng thái kết nối."""
         self.peer_id = uuid.uuid4().hex
         self.name = name
@@ -95,9 +50,12 @@ class ChatApp:
             ui_queue=self.ui_queue,
         )
         self.group_manager = GroupChatManager(self.peer_id, self.registry,
-                                              self._on_group_event)
+                                              self._on_group_event, invite_decision=invite_decision)
         # Địa chỉ chia sẻ được lấy từ socket chat của phiên hoặc phòng đã chọn.
         self.file_manager = FileTransferManager(self.peer_id, "0.0.0.0", downloads_dir)
+        self.file_manager.server.on_transfer_error = self._on_file_server_error
+        self.file_manager.server.on_upload_event = self._on_upload_event
+        self._auto_download_files = auto_download_files
         self._active_group_id: str | None = None
         self._group_unread_counts: dict[str, int] = {}
         self._group_history_archive: dict[str, dict] = {}
@@ -110,11 +68,11 @@ class ChatApp:
         self._stop = threading.Event()
         self._connections: set[socket.socket] = set()
         self._sessions: dict[str, ChatSession] = {}
-        self._senders: dict[str, SessionSender] = {}
+        self._senders: dict[str, TCPWriter] = {}
         self._active_session: ChatSession | None = None
         self._pending_outgoing: str | None = None
-        self._pending_incoming = False
-        self._incoming_ready = threading.Event()
+        self._pending_incoming: set[str] = set()
+        self._incoming_ready: dict[str, threading.Event] = {}
         self._connections_lock = threading.Lock()
         self._threads: list[threading.Thread] = []
 
@@ -155,6 +113,8 @@ class ChatApp:
             session.close()
         for conn in connections:
             close_connection(conn)
+        workers.extend(sender.thread for sender in senders)
+        workers.extend(session.heartbeat.thread for session in sessions if session.heartbeat)
         for worker in workers:
             if worker is not threading.current_thread():
                 worker.join(timeout=HANDSHAKE_TIMEOUT + 1)
@@ -187,6 +147,7 @@ class ChatApp:
         activated = False
         group_accepted = False
         session = None
+        ready = None
         try:
             conn.settimeout(HANDSHAKE_TIMEOUT)
             opening = recv_frame(conn)
@@ -194,7 +155,11 @@ class ChatApp:
                 raise EOFError("Peer đóng trước CHAT_OPEN")
             validate_tcp_message(opening)
             if opening["type"] == TYPE_GROUP_INVITE:
-                group_accepted = self.group_manager.accept_invite(conn, opening)
+                with self._connections_lock:
+                    archived = self._group_history_archive.get(opening["group_id"], {})
+                    history = ([dict(item) for item in archived.get("history", [])]
+                               if archived.get("host_id") == opening["peer_id"] else [])
+                group_accepted = self.group_manager.accept_invite(conn, opening, history=history)
                 if group_accepted:
                     with self._connections_lock:
                         self._connections.discard(conn)
@@ -208,13 +173,13 @@ class ChatApp:
             with self._connections_lock:
                 pending = self._pending_outgoing
                 allowed = (not self._stop.is_set()
-                           and self._active_session is None
-                           and not self._pending_incoming
-                           and (pending is None or
-                                (pending == peer_id and self.peer_id > peer_id)))
+                           and peer_id not in self._sessions
+                           and peer_id not in self._pending_incoming
+                           and (pending != peer_id or self.peer_id > peer_id))
                 if allowed:
-                    self._pending_incoming = True
-                    self._incoming_ready.clear()
+                    self._pending_incoming.add(peer_id)
+                    ready = self._incoming_ready.setdefault(peer_id, threading.Event())
+                    ready.clear()
                     reserved = True
                     if pending == peer_id:
                         self._pending_outgoing = None
@@ -225,21 +190,23 @@ class ChatApp:
                                                       self.peer_id, reason))
                 return
 
+            send_message(conn, build_chat_control(TYPE_CHAT_ACCEPT, self.peer_id))
+            conn.settimeout(None)
             session = ChatSession(peer_id, conn, "incoming")
-            sender = SessionSender(session)
             with self._connections_lock:
                 if self._stop.is_set():
-                    sender.stop()
                     raise OSError("Ứng dụng đang dừng")
                 self._sessions[peer_id] = session
-                self._senders[peer_id] = sender
-                self._active_session = session
-                self._pending_incoming = False
+                self._senders[peer_id] = self._make_sender(session)
+                # Kết nối đến không giành màn hình của hội thoại đang đọc.
+                viewed = self.chat_manager.get_active_conversation()
+                if viewed == peer_id or (viewed is None and self._active_session is None
+                                         and self._active_group_id is None):
+                    self._active_session = session
+                self._pending_incoming.discard(peer_id)
                 reserved = False
                 activated = True
             # Người nhận chưa tự gõ /chat nên chưa mở phòng trong ChatManager (vẫn ở màn hình ngoài)
-            send_message(conn, build_chat_control(TYPE_CHAT_ACCEPT, self.peer_id))
-            conn.settimeout(None)
             self._start_receiver(session)
             self._print(f"\n[TCP] {self._peer_name(peer_id)} đã mở kết nối chat từ {address[0]}! "
                         f"Dùng /chat {peer_id} để vào phòng trò chuyện.")
@@ -251,9 +218,12 @@ class ChatApp:
         finally:
             if reserved:
                 with self._connections_lock:
-                    self._pending_incoming = False
-            if reserved or activated:
-                self._incoming_ready.set()
+                    self._pending_incoming.discard(peer_id)
+            if ready is not None:
+                ready.set()
+                with self._connections_lock:
+                    if self._incoming_ready.get(peer_id) is ready:
+                        self._incoming_ready.pop(peer_id, None)
             if not activated and not group_accepted:
                 with self._connections_lock:
                     self._connections.discard(conn)
@@ -267,44 +237,56 @@ class ChatApp:
         self.chat_manager.leave_conversation()
         return prev.peer_id if prev else None
 
-    def select_peer(self, peer_id: str) -> None:
-        """Client: mở một kết nối và bắt tay CHAT_OPEN/CHAT_ACCEPT, hoặc mở lại phiên cũ."""
-        peer = self.registry.get_peer(peer_id)
-        if peer is None:
-            raise ValueError("Không tìm thấy peer; dùng /list để xem peer_id")
+    def connected_peer_ids(self) -> set[str]:
+        """Trả về các phiên chat riêng TCP còn sống, gồm cả những phiên chạy nền."""
+        with self._connections_lock:
+            return {key for key, session in self._sessions.items() if not session.closed.is_set()}
+
+    def focus_private(self, peer_id: str | None, *, include_history: bool = True) -> list[dict]:
+        """Cả hai: chọn hội thoại đang đọc độc lập với trạng thái socket."""
         with self._connections_lock:
             self._active_group_id = None
-
-        with self._connections_lock:
-            if self._active_session is not None:
-                if self._active_session.peer_id == peer_id:
-                    self.chat_manager.open_conversation(peer_id)
-                    self._print(f"[TCP] Đã ở trong phòng chat với {peer['name']}")
-                    return
-                # Đang chat với người khác: tạm thời đưa phiên cũ vào chạy nền và switch phòng
-                old_name = self._peer_name(self._active_session.peer_id)
-                self._print(f"[TCP] Tạm thời rời phòng chat với {old_name} (chạy nền)")
-                self._active_session = None
+            session = self._sessions.get(peer_id)
+            self._active_session = session if session and not session.closed.is_set() else None
+            if peer_id is None:
                 self.chat_manager.leave_conversation()
+                return []
+            return self.chat_manager.open_conversation(peer_id, include_history=include_history)
 
-            # Đang ở sảnh ngoài: kiểm tra xem đã có sẵn kết nối TCP còn sống với peer này chưa
-            existing_session = self._sessions.get(peer_id)
-            if existing_session is not None and not existing_session.closed.is_set():
-                self._active_session = existing_session
-                history = self.chat_manager.open_conversation(peer_id)
-                self._print(f"[TCP] Đã vào phòng chat với {peer['name']}")
-                if history:
-                    self._print(f"--- Lịch sử hội thoại ({len(history)} tin) ---")
-                    for m in history:
-                        sender = "Tôi" if m.get("is_me") else m.get("sender_name", m.get("sender_id"))
-                        prefix = "[HỆ THỐNG]" if m.get("kind") == "system" else f"[{sender}]"
-                        self._print(f"  {prefix}: {self.chat_manager.history_content(m)}")
-                return
+    def _open_private_view(self, peer_id: str, show_history: bool) -> None:
+        """Cả hai: mở lịch sử và xóa unread sau khi chọn peer."""
+        history = self.focus_private(peer_id, include_history=show_history)
+        self._print(f"[TCP] Đã vào phòng chat với {self._peer_name(peer_id)}")
+        if history and show_history:
+            self._print(f"--- Lịch sử hội thoại ({len(history)} tin) ---")
+            for message in history:
+                sender = "Tôi" if message.get("is_me") else message.get("sender_name", message.get("sender_id"))
+                prefix = "[HỆ THỐNG]" if message.get("kind") == "system" else f"[{sender}]"
+                self._print(f"  {prefix}: {self.chat_manager.history_content(message)}")
 
-            if self._pending_outgoing or self._pending_incoming:
-                raise ValueError("Đang thiết lập một phòng chat khác")
-            self._pending_outgoing = peer_id
-            self._incoming_ready.clear()
+    def select_peer(self, peer_id: str, *, show_history: bool = True) -> None:
+        """Client: tái sử dụng phiên hoặc mở TCP mới, giữ các phiên khác chạy nền."""
+        peer = self.registry.get_peer(peer_id)
+        with self._connections_lock:
+            existing = self._sessions.get(peer_id)
+            connected = existing is not None and not existing.closed.is_set()
+            if not connected:
+                if peer is None:
+                    raise ValueError("Không tìm thấy peer; dùng /list để xem peer_id")
+                if self._pending_outgoing is not None:
+                    raise ValueError("Đang thiết lập một phòng chat khác")
+                waiting_incoming = peer_id in self._pending_incoming
+                if not waiting_incoming:
+                    self._pending_outgoing = peer_id
+                ready = self._incoming_ready.setdefault(peer_id, threading.Event())
+        if connected:
+            self._open_private_view(peer_id, show_history)
+            return
+        if waiting_incoming:
+            if not ready.wait(HANDSHAKE_TIMEOUT) or peer_id not in self.connected_peer_ids():
+                raise OSError("Kết nối đến từ peer không hoàn tất")
+            self._open_private_view(peer_id, show_history)
+            return
 
         conn = None
         session = None
@@ -320,43 +302,40 @@ class ChatApp:
                 raise EOFError("Peer đóng trước CHAT_ACCEPT")
             validate_tcp_message(reply)
             if reply["type"] == TYPE_CHAT_REJECT:
-                expect_incoming = (reply["reason"] == "duplicate"
-                                   and self.peer_id > peer_id)
+                expect_incoming = (reply["reason"] == "duplicate" and self.peer_id > peer_id)
                 raise ValueError(f"Peer từ chối chat: {reply['reason']}")
             if reply["type"] != TYPE_CHAT_ACCEPT or reply["peer_id"] != peer_id:
                 raise ValueError("CHAT_ACCEPT không khớp peer đã chọn")
             conn.settimeout(None)
             with self._connections_lock:
-                if (self._pending_outgoing == peer_id
-                        and self._active_session is None and not self._stop.is_set()):
+                if self._pending_outgoing == peer_id and not self._stop.is_set():
                     session = ChatSession(peer_id, conn, "outgoing")
-                    sender = SessionSender(session)
                     self._sessions[peer_id] = session
-                    self._senders[peer_id] = sender
-                    self._active_session = session
+                    self._senders[peer_id] = self._make_sender(session)
                     self._pending_outgoing = None
-            if session is not None:
-                self.chat_manager.open_conversation(peer_id)
-                self._start_receiver(session)
-                self._print(f"[TCP] Đã kết nối tới {peer['name']}; hai bên có thể nhắn tin")
+            if session is None:
+                raise OSError("Phiên chat đã bị hủy khi đang kết nối")
+            self._open_private_view(peer_id, show_history)
+            self._start_receiver(session)
         except (OSError, EOFError, ValueError, UnicodeError):
             if session is not None:
                 self._on_close(session)
-            else:
-                with self._connections_lock:
-                    incoming_winning = (self._pending_incoming
-                                        and self._pending_outgoing != peer_id)
-                if incoming_winning or expect_incoming:
-                    self._incoming_ready.wait(HANDSHAKE_TIMEOUT)
-                with self._connections_lock:
-                    winner = (self._active_session is not None
-                              and self._active_session.peer_id == peer_id)
-                if not winner:
-                    raise
+                raise
+            with self._connections_lock:
+                incoming_winning = peer_id in self._pending_incoming
+            if incoming_winning or expect_incoming:
+                ready.wait(HANDSHAKE_TIMEOUT)
+            with self._connections_lock:
+                winner = self._sessions.get(peer_id)
+            if winner is None or winner.closed.is_set():
+                raise
+            self._open_private_view(peer_id, show_history)
         finally:
             with self._connections_lock:
                 if self._pending_outgoing == peer_id:
                     self._pending_outgoing = None
+                if peer_id not in self._pending_incoming and self._incoming_ready.get(peer_id) is ready:
+                    self._incoming_ready.pop(peer_id, None)
                 if session is None and conn is not None:
                     self._connections.discard(conn)
             if session is None and conn is not None:
@@ -364,28 +343,55 @@ class ChatApp:
 
     def _start_receiver(self, session: ChatSession) -> None:
         """Cả hai: khởi động một thread đọc duy nhất cho socket của phiên."""
+        with self._connections_lock:
+            if self._sessions.get(session.peer_id) is not session:
+                return
+            sender = self._senders[session.peer_id]
+            session.heartbeat = TCPHeartbeat(
+                sender.send, lambda exc: self._on_close(session, str(exc)), "TCP-heartbeat"
+            )
+            session.heartbeat.thread.start()
         worker = threading.Thread(target=receive_loop,
                                   args=(session, self._stop, self.on_message,
                                         self._on_close), name="TCP-receiver",
                                   daemon=True)
         self._start_worker(worker)
 
-    def _on_close(self, session: ChatSession) -> None:
+    def _make_sender(self, session: ChatSession) -> TCPWriter:
+        def failed(exc: Exception, count: int, fatal: bool) -> None:
+            if count:
+                self._notify_send_failure(session, count, str(exc))
+            if fatal:
+                self._on_close(session, str(exc))
+
+        return TCPWriter(session.send, failed, f"TCP-TX-{session.peer_id[:8]}")
+
+    def _notify_send_failure(self, session: ChatSession, count: int, reason: str) -> None:
+        if not self._stop.is_set():
+            text = f"Gửi thất bại {count} tin đang chờ tới {self._peer_name(session.peer_id)}: {reason}"
+            self.chat_manager.add_system_notice(session.peer_id, text)
+            self._print(f"[TCP] {text}")
+
+    def _on_close(self, session: ChatSession, reason: str = "Peer đã ngắt kết nối.") -> None:
         """Cả hai: bỏ phiên đã đóng và xóa socket khỏi tập đang mở."""
         with self._connections_lock:
             self._connections.discard(session.conn)
-            if self._sessions.get(session.peer_id) is session:
-                del self._sessions[session.peer_id]
+            if self._sessions.get(session.peer_id) is not session:
+                session.close()
+                return
+            del self._sessions[session.peer_id]
             sender = self._senders.pop(session.peer_id, None)
             was_active = self._active_session is session
             if was_active:
                 self._active_session = None
-        if sender:
-            sender.stop()
+                # Lịch sử vẫn đang được xem dù TCP đã đóng.
+        discarded = sender.stop() if sender else 0
         session.close()
-        self.chat_manager.on_peer_disconnected(session.peer_id)
-        if was_active and not self._stop.is_set():
-            self._print(f"[TCP] Chat với {self._peer_name(session.peer_id)} đã kết thúc")
+        if discarded:
+            self._notify_send_failure(session, discarded, reason)
+        if not self._stop.is_set():
+            self.chat_manager.on_peer_disconnected(session.peer_id, reason)
+            self._print(f"[TCP] Chat với {self._peer_name(session.peer_id)} đã kết thúc: {reason}")
 
     def send_chat(self, content: str) -> None:
         """Cả hai: chuẩn bị qua ChatManager và gửi CHAT bất đồng bộ qua TX Queue."""
@@ -404,9 +410,11 @@ class ChatApp:
                 sender.send(packet)
             else:
                 session.send(packet)
-        except OSError:
-            self._on_close(session)
-            raise
+        except SendQueueFull as exc:
+            self._notify_send_failure(session, 1, str(exc))
+        except OSError as exc:
+            self._notify_send_failure(session, 1, str(exc))
+            self._on_close(session, str(exc))
 
     def on_message(self, session: ChatSession, message: dict) -> None:
         """Cả hai: xử lý CHAT qua ChatManager và hiển thị lên giao diện."""
@@ -420,7 +428,7 @@ class ChatApp:
             sender_name = self._peer_name(session.peer_id)
             if self.chat_manager.record_private_file(session.peer_id, metadata, sender_name):
                 unread = self.chat_manager.get_unread_count(session.peer_id)
-                self._receive_file(metadata, sender_name, unread)
+                self._offer_file(metadata, sender_name, unread)
         elif message["type"] == TYPE_CHAT:
             record = self.chat_manager.on_message_received(
                 message,
@@ -481,13 +489,28 @@ class ChatApp:
                 self.chat_manager.record_private_file(session.peer_id, metadata, self.name, outgoing=True)
             key = (self.peer_id, metadata["transfer_id"])
             self.chat_manager.set_file_status(key, "Đã chia sẻ")
-            self._file_event("FILE_SHARED", f"[FILE] Đã chia sẻ {metadata['file_name']}")
+            self._file_event("FILE_SHARED", f"[FILE] Đã chia sẻ {metadata['file_name']}",
+                             metadata=metadata, target=group_id or session.peer_id)
         except (OSError, ValueError, FileTransferError) as exc:
             if metadata is not None:
                 self.file_manager.server.unregister_file(metadata["transfer_id"])
             self._file_event("FILE_ERROR", f"[FILE LỖI] {Path(path).name}: {exc}")
 
-    def _receive_file(self, metadata: dict, source: str, unread: int = 0) -> None:
+    def set_auto_download_files(self, enabled: bool) -> None:
+        """Cả hai: chọn tải tự động hoặc chờ người dùng yêu cầu tải."""
+        with self._connections_lock:
+            self._auto_download_files = bool(enabled)
+
+    def _offer_file(self, metadata: dict, source: str, unread: int) -> None:
+        with self._connections_lock:
+            auto_download = self._auto_download_files
+        if auto_download:
+            self.download_file(metadata, source, unread)
+        else:
+            self._file_event("FILE_OFFER", f"{source} chia sẻ {metadata['file_name']}",
+                             metadata=dict(metadata), source=source)
+
+    def download_file(self, metadata: dict, source: str, unread: int = 0) -> None:
         """Khởi động lượt tải và chuyển trạng thái về Event Queue."""
         key = (metadata["sender_id"], metadata["transfer_id"])
         name = metadata["file_name"]
@@ -496,7 +519,8 @@ class ChatApp:
             return
         label = f"{name} [{metadata['transfer_id'][:8]}]"
         self._file_event("FILE_RECEIVED",
-                         f"[FILE] {source} chia sẻ {label} ({format_bytes(metadata['file_size'])}){badge}. Đang tải.")
+                         f"[FILE] {source} chia sẻ {label} ({format_bytes(metadata['file_size'])}){badge}. Đang tải.",
+                         metadata=metadata, source=source)
         last_percent = 0
 
         def progress(current: int, total: int) -> None:
@@ -504,15 +528,17 @@ class ChatApp:
             percent = current * 100 // total if total else 100
             if percent == 100 or percent >= last_percent + 10:
                 last_percent = percent
-                self._file_event("FILE_PROGRESS", f"[FILE] {label} {format_progress_bar(current, total)}")
+                self._file_event("FILE_PROGRESS", f"[FILE] {label} {format_progress_bar(current, total)}",
+                                 metadata=metadata, current=current, total=total)
 
         def complete(saved_path: str) -> None:
             self.chat_manager.set_file_status(key, "Đã tải")
-            self._file_event("FILE_COMPLETE", f"[FILE] Đã tải {label} → {saved_path}")
+            self._file_event("FILE_COMPLETE", f"[FILE] Đã tải {label} → {saved_path}",
+                             metadata=metadata, path=saved_path)
 
         def error(exc: Exception) -> None:
             self.chat_manager.set_file_status(key, "Tải lỗi")
-            self._file_event("FILE_ERROR", f"[FILE LỖI] {label}: {exc}")
+            self._file_event("FILE_ERROR", f"[FILE LỖI] {label}: {exc}", metadata=metadata)
 
         try:
             self.file_manager.fetch_file(metadata, on_progress=progress, on_complete=complete,
@@ -520,10 +546,20 @@ class ChatApp:
         except (OSError, ValueError, FileTransferError) as exc:
             error(exc)
 
-    def _file_event(self, event: str, text: str) -> None:
+    def _file_event(self, event: str, text: str, **details) -> None:
         """Đưa thông báo tệp tới giao diện mà không ghi lên dòng nhập."""
         if not self._stop.is_set():
-            self.ui_queue.put({"event": event, "text": text})
+            self.ui_queue.put({"event": event, "text": text, **details})
+
+    def _on_upload_event(self, event: str, metadata, address: tuple, current: int) -> None:
+        if not self._stop.is_set():
+            self.ui_queue.put({"event": event, "metadata": metadata.to_dict(),
+                               "endpoint": f"{address[0]}:{address[1]}",
+                               "current": current, "total": metadata.file_size})
+
+    def _on_file_server_error(self, transfer_id: str, name: str, ip: str, reason: str) -> None:
+        label = name or transfer_id or "Yêu cầu tệp"
+        self._file_event("FILE_UPLOAD_ERROR", f"[FILE LỖI] Gửi {label} tới {ip}: {reason}")
 
     def leave(self, peer_id: str | None = None) -> None:
         """Cả hai: gửi CHAT_CLOSE rồi đóng phòng hiện tại hoặc peer_id chỉ định."""
@@ -548,16 +584,22 @@ class ChatApp:
             self._print("Không có phòng chat nào đang mở để rời.")
             return
 
-        if sender:
-            sender.stop()
         if self.chat_manager.get_active_conversation() == session.peer_id:
             self.chat_manager.leave_conversation()
+        if session.heartbeat:
+            session.heartbeat.stop()
         try:
-            session.send(build_chat_control(TYPE_CHAT_CLOSE, self.peer_id))
+            if sender is not None:
+                done = threading.Event()
+                sender.send(build_chat_control(TYPE_CHAT_CLOSE, self.peer_id), done)
+                done.wait(TCP_CLOSE_GRACE)
         except OSError:
             pass
         finally:
+            discarded = sender.stop() if sender else 0
             session.close()
+            if discarded:
+                self._notify_send_failure(session, discarded, "Đã rời phiên chat")
         self._print(f"[TCP] Đã đóng kết nối và rời phòng chat với {self._peer_name(session.peer_id)}")
 
     def create_group(self, name: str, peer_ids: list[str]) -> str:
@@ -583,7 +625,7 @@ class ChatApp:
             raise ValueError("Có nhiều phòng cùng tên; dùng group_id từ /group list")
         raise ValueError(f"Không tìm thấy phòng nhóm '{group_ref}'; dùng /group list")
 
-    def open_group(self, group_id: str) -> None:
+    def open_group(self, group_id: str, *, show_history: bool = True) -> None:
         """Cả hai: chọn phòng theo ID hoặc tên mà không đóng Private Chat."""
         group_id = self.resolve_group_id(group_id)
         room = self.group_manager.get_room(group_id)
@@ -593,9 +635,9 @@ class ChatApp:
         with self._connections_lock:
             self._active_group_id = group_id
             self._group_unread_counts[group_id] = 0
-        snapshot = room.snapshot()
-        self._print(f"[GROUP] Đang ở {snapshot['name']} ({group_id})")
-        self._print_group_history(snapshot["history"])
+        self._print(f"[GROUP] Đang ở {room.name} ({group_id})")
+        if show_history:
+            self._print_group_history(room.snapshot()["history"])
 
     def get_group_history(self, group_ref: str | None = None) -> tuple[str, list[dict]]:
         """Cả hai: đọc lịch sử của phòng đang mở hoặc phòng đã đóng."""
@@ -673,6 +715,8 @@ class ChatApp:
 
     def _on_group_event(self, event: str, room, detail: dict | None) -> None:
         """Cả hai: hiển thị tin và thay đổi thành viên nhóm từ worker."""
+        self.ui_queue.put({"event": "GROUP_EVENT", "action": event, "group_id": room.group_id,
+                           "name": room.name, "detail": detail})
         if event == "closed":
             snapshot = room.snapshot()
             with self._connections_lock:
@@ -684,9 +728,16 @@ class ChatApp:
                 private = self._active_session
             if was_active and private is not None:
                 self.chat_manager.open_conversation(private.peer_id)
-            self._print(f"[GROUP] Phòng {room.name} đã đóng")
+            text = f"Đã rời nhóm {room.name}" if detail and detail.get("left") else f"Phòng {room.name} đã đóng"
+            self._print(f"[GROUP] {text}")
         elif event == "invited":
             self._print(f"[GROUP] Đã tham gia {room.name} ({room.group_id}); dùng /group open {room.group_id}")
+        elif event == "history_synced" and detail is not None:
+            self._print(f"[GROUP] Đã đồng bộ {detail['count']} tin lịch sử của {room.name}")
+            if self.get_active_group() == room.group_id:
+                self._print_group_history(room.snapshot()["history"])
+        elif event in ("joined", "invite_accepted") and detail is not None:
+            self._print(f"[GROUP] {self._peer_name(detail['peer_id'])} đã tham gia nhóm {room.name}")
         elif event in ("message", "file") and detail is not None:
             unread = 0
             with self._connections_lock:
@@ -696,7 +747,7 @@ class ChatApp:
                     self._group_unread_counts[room.group_id] = unread
             sender = self._peer_name(detail["sender_id"])
             if event == "file":
-                self._receive_file(detail["file_metadata"], f"{sender} trong nhóm {room.name}", unread)
+                self._offer_file(detail["file_metadata"], f"{sender} trong nhóm {room.name}", unread)
             elif active:
                 self._print(f"\n[GROUP {room.name}] {sender}: {detail['content']}")
             else:
@@ -717,8 +768,16 @@ class ChatApp:
     def _on_peer_event(self, event: str, peer: dict) -> None:
         """Cả hai: thông báo trạng thái hiện diện của peer qua UDP."""
         status = "offline" if event == "offline" else peer["status"]
+        self.ui_queue.put({"event": "PEER_PRESENCE", "peer": dict(peer, status=status)})
         if event == "offline":
-            self.chat_manager.on_peer_disconnected(peer["peer_id"])
+            with self._connections_lock:
+                session = self._sessions.get(peer["peer_id"])
+            if session is not None:
+                if session.closed.is_set():
+                    self._on_close(session)
+                elif session.heartbeat is not None:
+                    session.heartbeat.probe()
+            self.group_manager.probe_peer(peer["peer_id"])
         self._print(f"[UDP] {peer['name']} ({peer['peer_id']}) status: {status}")
 
     def _print(self, message: str) -> None:

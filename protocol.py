@@ -2,6 +2,7 @@
 
 import ipaddress
 import json
+import math
 from pathlib import PureWindowsPath
 import re
 import socket
@@ -14,11 +15,15 @@ TYPE_CHAT_OPEN = "CHAT_OPEN"
 TYPE_CHAT_ACCEPT = "CHAT_ACCEPT"
 TYPE_CHAT_REJECT = "CHAT_REJECT"
 TYPE_CHAT_CLOSE = "CHAT_CLOSE"
+TYPE_TCP_PING = "TCP_PING"
+TYPE_TCP_PONG = "TCP_PONG"
 TYPE_GROUP_INVITE = "GROUP_INVITE"
 TYPE_GROUP_JOIN = "GROUP_JOIN"
 TYPE_GROUP_DECLINE = "GROUP_DECLINE"
 TYPE_GROUP_MEMBERS = "GROUP_MEMBERS"
 TYPE_GROUP_CHAT = "GROUP_CHAT"
+TYPE_GROUP_HISTORY = "GROUP_HISTORY"
+GROUP_HISTORY_CHUNK_SIZE = min(32768, (MAX_FRAME_SIZE - 512) // 2)
 TYPE_GROUP_LEAVE = "GROUP_LEAVE"
 TYPE_GROUP_CLOSE = "GROUP_CLOSE"
 TYPE_FILE_ANNOUNCE = "FILE_ANNOUNCE"
@@ -27,7 +32,7 @@ FILE_ANNOUNCEMENT_TYPES = (TYPE_FILE_ANNOUNCE, TYPE_GROUP_FILE_ANNOUNCE)
 GROUP_MESSAGE_TYPES = frozenset((TYPE_GROUP_INVITE, TYPE_GROUP_JOIN,
                                  TYPE_GROUP_DECLINE, TYPE_GROUP_MEMBERS,
                                  TYPE_GROUP_CHAT, TYPE_GROUP_LEAVE,
-                                 TYPE_GROUP_CLOSE, TYPE_GROUP_FILE_ANNOUNCE))
+                                 TYPE_GROUP_CLOSE, TYPE_GROUP_FILE_ANNOUNCE, TYPE_GROUP_HISTORY))
 
 
 def build_hello_message(peer_id: str, name: str, tcp_port: int,
@@ -103,11 +108,16 @@ def validate_tcp_message(message: dict) -> dict:
     message_type = message.get("type")
     if message_type == TYPE_CHAT:
         return validate_chat_message(message)
+    if message_type in (TYPE_TCP_PING, TYPE_TCP_PONG):
+        token = message.get("token")
+        if not isinstance(token, str) or not 1 <= len(token) <= 64:
+            raise ValueError("Heartbeat TCP cần token hợp lệ")
+        return message
     if message_type in FILE_ANNOUNCEMENT_TYPES:
         return validate_file_announcement(message)
     if message_type in (TYPE_GROUP_INVITE, TYPE_GROUP_JOIN,
                         TYPE_GROUP_DECLINE, TYPE_GROUP_MEMBERS,
-                        TYPE_GROUP_CHAT, TYPE_GROUP_LEAVE, TYPE_GROUP_CLOSE):
+                        TYPE_GROUP_CHAT, TYPE_GROUP_LEAVE, TYPE_GROUP_CLOSE, TYPE_GROUP_HISTORY):
         return validate_group_message(message)
     if message_type not in (TYPE_CHAT_OPEN, TYPE_CHAT_ACCEPT,
                             TYPE_CHAT_REJECT, TYPE_CHAT_CLOSE):
@@ -128,7 +138,7 @@ def validate_group_message(message: dict) -> dict:
         return validate_file_announcement(message)
     if message_type not in (TYPE_GROUP_INVITE, TYPE_GROUP_JOIN,
                             TYPE_GROUP_DECLINE, TYPE_GROUP_MEMBERS,
-                            TYPE_GROUP_CHAT, TYPE_GROUP_LEAVE, TYPE_GROUP_CLOSE):
+                            TYPE_GROUP_CHAT, TYPE_GROUP_LEAVE, TYPE_GROUP_CLOSE, TYPE_GROUP_HISTORY):
         raise ValueError("Loại thông điệp nhóm không hợp lệ")
     if not isinstance(message.get("group_id"), str) or not message["group_id"]:
         raise ValueError("group_id phải là chuỗi không rỗng")
@@ -144,6 +154,14 @@ def validate_group_message(message: dict) -> dict:
                 or any(not isinstance(peer_id, str) or not peer_id for peer_id in members)
                 or len(members) != len(set(members))):
             raise ValueError("GROUP_MEMBERS cần danh sách peer_id duy nhất")
+    elif message_type == TYPE_GROUP_HISTORY:
+        if type(message.get("sequence")) is not int or message["sequence"] < 0:
+            raise ValueError("GROUP_HISTORY cần sequence không âm")
+        if type(message.get("final")) is not bool:
+            raise ValueError("GROUP_HISTORY cần final dạng bool")
+        data = message.get("data")
+        if not isinstance(data, str) or not 0 < len(data) <= GROUP_HISTORY_CHUNK_SIZE:
+            raise ValueError("GROUP_HISTORY có dữ liệu không hợp lệ")
     elif message_type == TYPE_GROUP_CHAT:
         if "file_metadata" in message:
             raise ValueError("GROUP_CHAT không chứa file_metadata")
@@ -155,6 +173,47 @@ def validate_group_message(message: dict) -> dict:
         if not isinstance(message.get("reason"), str):
             raise ValueError("GROUP_DECLINE cần reason")
     return message
+
+
+def validate_group_history(history: list, group_id: str) -> list[dict]:
+    """Cả hai: kiểm tra bản ghi lịch sử, chỉ giữ văn bản và thông báo tệp đã lưu."""
+    if not isinstance(history, list):
+        raise ValueError("Lịch sử nhóm phải là danh sách")
+    records = []
+    for item in history:
+        if not isinstance(item, dict) or item.get("type") not in (TYPE_GROUP_CHAT, TYPE_GROUP_FILE_ANNOUNCE):
+            raise ValueError("Bản ghi lịch sử nhóm không hợp lệ")
+        if item.get("group_id", group_id) != group_id:
+            raise ValueError("Lịch sử không khớp nhóm")
+        if not isinstance(item.get("sender_id"), str) or not item["sender_id"]:
+            raise ValueError("Lịch sử thiếu sender_id")
+        if not isinstance(item.get("content"), str) or not item["content"].strip():
+            raise ValueError("Lịch sử thiếu content")
+        timestamp = item.get("timestamp")
+        try:
+            valid_time = type(timestamp) in (int, float) and math.isfinite(timestamp) and timestamp >= 0
+        except OverflowError:
+            valid_time = False
+        if not valid_time:
+            raise ValueError("Timestamp lịch sử không hợp lệ")
+        key = "msg_id" if item["type"] == TYPE_GROUP_CHAT else "transfer_id"
+        if not isinstance(item.get(key), str) or not item[key]:
+            raise ValueError(f"Lịch sử thiếu {key}")
+        # Không phát lại FILE_ANNOUNCE hoặc tự động tải lại tệp cũ.
+        records.append({"type": item["type"], "group_id": group_id,
+                        "sender_id": item["sender_id"], key: item[key],
+                        "content": item["content"], "timestamp": timestamp})
+    return records
+
+
+def build_group_history_chunks(group_id: str, host_id: str, history: list[dict]):
+    """Host: chia JSON lịch sử thành nhiều frame nhỏ, kể cả khi một tin rất dài."""
+    data = json.dumps(validate_group_history(history, group_id), ensure_ascii=True,
+                      separators=(",", ":"), allow_nan=False)
+    for sequence, start in enumerate(range(0, len(data), GROUP_HISTORY_CHUNK_SIZE)):
+        yield build_group_message(TYPE_GROUP_HISTORY, group_id, host_id,
+                                  sequence=sequence, data=data[start:start + GROUP_HISTORY_CHUNK_SIZE],
+                                  final=start + GROUP_HISTORY_CHUNK_SIZE >= len(data))
 
 
 def build_file_announcement(metadata: dict) -> dict:

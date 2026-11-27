@@ -18,6 +18,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import logging
 import os
 import socket
 import struct
@@ -185,6 +186,8 @@ class FileServer:
         # Callbacks
         self.on_transfer_progress: Optional[Callable[[str, str, int, int], None]] = None
         self.on_transfer_complete: Optional[Callable[[str, str, str], None]] = None
+        self.on_transfer_error: Optional[Callable[[str, str, str, str], None]] = None
+        self.on_upload_event: Optional[Callable[[str, FileMetadata, tuple, int], None]] = None
 
     def start(self) -> int:
         """Khởi động server truyền file và trả về cổng thực tế đang lắng nghe."""
@@ -265,7 +268,8 @@ class FileServer:
                 conn, addr = self._server_sock.accept()
             except socket.timeout:
                 continue
-            except OSError:
+            except OSError as exc:
+                self._report_error("", "", self.bind_ip, exc)
                 break
 
             with self._lock:
@@ -285,36 +289,42 @@ class FileServer:
     def _handle_client(self, conn: socket.socket, addr: tuple) -> None:
         """Xử lý yêu cầu kéo file từ một client kết nối tới."""
         transfer_id = ""
+        file_name = ""
+        response_started = False
+        metadata = None
+        bytes_sent = 0
         try:
             conn.settimeout(FILE_SOCKET_TIMEOUT)
 
             # 1. Đọc frame yêu cầu từ client (Header 4-byte độ dài + JSON UTF-8)
             raw_len = self._recv_exact(conn, 4)
             if len(raw_len) != 4:
-                return
+                raise EOFError("Client đóng kết nối trước khi gửi đủ yêu cầu tải tệp")
             req_len = struct.unpack("!I", raw_len)[0]
             if not 0 < req_len <= 65536:
                 raise ValueError("Header yêu cầu tệp quá lớn")
 
             raw_req = self._recv_exact(conn, req_len)
+            if len(raw_req) != req_len:
+                raise EOFError("Client đóng kết nối giữa yêu cầu tải tệp")
             request = json.loads(raw_req.decode("utf-8"))
             if not isinstance(request, dict) or request.get("action") != "PULL":
                 raise ValueError("Yêu cầu tải tệp không hợp lệ")
-            transfer_id = request.get("transfer_id", "")
-            if not isinstance(transfer_id, str):
-                raise ValueError("transfer_id phải là chuỗi")
+            requested_id = request.get("transfer_id")
+            if not isinstance(requested_id, str) or not requested_id:
+                raise ValueError("transfer_id phải là chuỗi không rỗng")
+            transfer_id = requested_id
 
             # 2. Kiểm tra tính hợp lệ của transfer_id
             with self._lock:
                 file_entry = self._shared_files.get(transfer_id)
 
             if not file_entry:
-                resp = {"status": "ERROR", "message": "Tệp tin không tồn tại hoặc đã bị hủy"}
-                self._send_json(conn, resp)
-                return
+                raise FileNotFoundTransferError("Tệp tin không tồn tại hoặc đã bị hủy")
 
             file_path = file_entry["path"]
             metadata: FileMetadata = file_entry["metadata"]
+            file_name = metadata.file_name
 
             # 3. Phản hồi xác nhận sẵn sàng truyền file
             resp = {
@@ -324,17 +334,23 @@ class FileServer:
                 "file_size": metadata.file_size,
                 "sha256": metadata.sha256,
             }
-            self._send_json(conn, resp)
-
             # 4. Bắt đầu stream dữ liệu nhị phân nguyên bản (Raw Binary Stream)
-            bytes_sent = 0
+            last_percent = -10
             with open(file_path, "rb") as f:
-                while not self._stop_event.is_set():
-                    chunk = f.read(FILE_CHUNK_SIZE)
+                if os.fstat(f.fileno()).st_size != metadata.file_size:
+                    raise FileTransferError("Kích thước tệp đã thay đổi. Hãy chia sẻ lại.")
+                response_started = True
+                self._send_json(conn, resp)
+                while bytes_sent < metadata.file_size and not self._stop_event.is_set():
+                    chunk = f.read(min(FILE_CHUNK_SIZE, metadata.file_size - bytes_sent))
                     if not chunk:
-                        break
+                        raise EOFError(f"Tệp dừng giữa chừng ({bytes_sent}/{metadata.file_size} byte)")
                     conn.sendall(chunk)
                     bytes_sent += len(chunk)
+                    percent = bytes_sent * 100 // metadata.file_size
+                    if self.on_upload_event and percent >= last_percent + 10:
+                        self.on_upload_event("FILE_SENDING", metadata, addr, bytes_sent)
+                        last_percent = percent
 
                     if self.on_transfer_progress:
                         self.on_transfer_progress(
@@ -343,17 +359,32 @@ class FileServer:
 
             if bytes_sent == metadata.file_size and self.on_transfer_complete:
                 self.on_transfer_complete(transfer_id, metadata.file_name, addr[0])
+            if bytes_sent == metadata.file_size and self.on_upload_event:
+                self.on_upload_event("FILE_SENT", metadata, addr, bytes_sent)
 
-        except (OSError, ValueError, json.JSONDecodeError):
-            pass
+        except (OSError, ValueError, EOFError, FileTransferError) as exc:
+            if not self._stop_event.is_set() and not response_started and not isinstance(exc, EOFError):
+                try:
+                    error_text = str(exc) if isinstance(exc, FileTransferError) else "Không thể chuẩn bị tệp"
+                    self._send_json(conn, {"status": "ERROR", "message": error_text})
+                except OSError:
+                    pass
+            self._report_error(transfer_id, file_name, addr[0], exc)
+            if metadata is not None and self.on_upload_event:
+                self.on_upload_event("FILE_SEND_FAILED", metadata, addr, bytes_sent)
         finally:
             with self._lock:
                 self._active_connections.discard(conn)
-            try:
-                conn.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            conn.close()
+            _close_file_socket(conn)
+
+    def _report_error(self, transfer_id: str, file_name: str, peer_ip: str, exc: Exception) -> None:
+        if self._stop_event.is_set():
+            return
+        if self.on_transfer_error is not None:
+            self.on_transfer_error(transfer_id, file_name, peer_ip, str(exc))
+        else:
+            logging.getLogger(__name__).warning("Lỗi gửi tệp %s tới %s: %s",
+                                                file_name or transfer_id, peer_ip, exc)
 
     def _recv_exact(self, conn: socket.socket, num_bytes: int) -> bytes:
         """Đọc chính xác num_bytes từ socket."""
