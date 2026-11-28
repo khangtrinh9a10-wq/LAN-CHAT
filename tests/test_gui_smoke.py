@@ -95,6 +95,149 @@ class DesktopSmokeTests(unittest.TestCase):
     def test_stable_identity_presence_and_reconnect_after_restart(self):
         self.run_with_peers(self.run_restart_flow)
 
+    def test_typing_read_receipts_drop_preview_and_retry(self):
+        self.run_with_peers(self.run_ux_flow)
+
+    def run_ux_flow(self):
+        from PySide6.QtCore import QMimeData, QPoint, QPointF, QUrl
+        from PySide6.QtGui import QDragEnterEvent, QDropEvent, QImage
+        from file_transfer import FileTransferError
+        from protocol import encode_discovery_hello
+
+        a, b, c = [self.make_peer(name) for name in ("An", "Bình", "Chi")]
+        an, binh = a.chat.peer_id, b.chat.peer_id
+        for receiver in (a, b, c):
+            for sender in (a, b, c):
+                if receiver is not sender:
+                    receiver.chat.discovery._handle_packet(encode_discovery_hello(
+                        sender.chat.peer_id, sender.chat.name, sender.chat.port), "127.0.0.1")
+        self.wait(lambda: len(a.online) == len(b.online) == len(c.online) == 2, "Thiếu peer UX")
+        self.pick(a.peer_list, ("peer", binh))
+        self.wait(lambda: binh in a.connected and not a._busy, "Chưa kết nối riêng")
+        self.pick(b.peer_list, ("peer", an))
+        self.wait(lambda: b.selected == ("peer", an) and not b._busy, "Chưa chọn phòng nhận")
+        self.qt.setActiveWindow(a)
+        a.composer.setFocus()
+        a.composer.setPlainText("Đang gõ thử")
+        a._activity_tick()
+        self.wait(lambda: "đang soạn" in b.typing_label.text(), "Không hiện typing từ TCP")
+        a.composer.clear()
+        a._activity_tick()
+        self.wait(lambda: not b.typing_label.text(), "Không tắt typing khi xóa nội dung")
+        a.composer.setPlainText("Tin cần xác nhận đã xem")
+        self.wait(a.send_button.isEnabled, "Chưa cho gửi")
+        a.send_button.click()
+        self.wait(lambda: any(row["content"] == "Tin cần xác nhận đã xem" for row in b._rendered), "Chưa nhận tin")
+        packet = next(row for row in a.chat.chat_manager.get_history(binh) if row["kind"] == "text")
+        self.assertNotIn("read_by", packet)
+        self.qt.setActiveWindow(b)
+        self.wait(b.isActiveWindow, "Cửa sổ nhận chưa hoạt động")
+        b._activity_tick()
+        self.wait(lambda: binh in a.chat.chat_manager.get_history(binh)[0].get("read_by", []), "Thiếu ACK đã xem")
+        self.wait(lambda: any("Đã xem" in widget.text() for widget, _ in a._tx_labels.values()), "GUI chưa hiện đã xem")
+
+        b.auto_download_box.setChecked(False)
+        self.wait(lambda: not b._busy, "Chưa chuyển sang tải thủ công")
+        image_path = self.root / "ảnh kéo thả.png"
+        image = QImage(80, 50, QImage.Format.Format_RGB32)
+        image.fill(Qt.GlobalColor.cyan)
+        self.assertTrue(image.save(str(image_path)))
+        self.qt.setActiveWindow(a)
+        a.composer.setPlainText("Nháp vẫn giữ khi thả tệp")
+        self.wait(a.pick_button.isEnabled, "Chưa cho đính kèm")
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(image_path))])
+        enter = QDragEnterEvent(QPoint(10, 10), Qt.DropAction.CopyAction, mime,
+                                Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        self.qt.sendEvent(a.composer.viewport(), enter)
+        self.assertTrue(enter.isAccepted())
+        drop = QDropEvent(QPointF(10, 10), Qt.DropAction.CopyAction, mime,
+                          Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        self.qt.sendEvent(a.composer.viewport(), drop)
+        self.assertTrue(drop.isAccepted())
+        self.wait(lambda: any(e["event"] == "FILE_OFFER" for e in b.transfers.values()), "Kéo thả chưa chia sẻ tệp")
+        key = next(key for key, e in b.transfers.items() if e["event"] == "FILE_OFFER")
+        self.wait(lambda: any(card.preview.isVisible() for card in a._file_cards.values()), "Chưa xem trước ảnh gửi")
+        with patch.object(b.chat.file_manager, "fetch_file", side_effect=FileTransferError("Lỗi mạng kiểm thử")):
+            b._transfer_action(key)
+            self.wait(lambda: b.transfers[key]["event"] == "FILE_ERROR", "Chưa hiển thị tải lỗi")
+        self.assertEqual(b.transfers[key]["card"].action.text(), "Tải lại")
+        b.transfers[key]["card"].action.click()
+        self.wait(lambda: b.transfers[key]["event"] == "FILE_COMPLETE", "Tải lại không thành công")
+        self.wait(lambda: any(card.preview.isVisible() for card in b._file_cards.values()), "Chưa xem trước ảnh đã kiểm SHA-256")
+        self.assertEqual(Path(b.transfers[key]["path"]).read_bytes(), image_path.read_bytes())
+        self.assertEqual(a.composer.toPlainText(), "Nháp vẫn giữ khi thả tệp")
+
+        self.qt.setActiveWindow(a)
+        self.room_picker(a, True)
+        self.wait(lambda: a.active is not None and a.active[0] == "group" and not a._busy, "Chưa tạo nhóm UX")
+        group = a.active
+        self.wait(lambda: group[1] in b.rooms and len(b.rooms[group[1]]["members"]) == 3, "Thiếu thành viên nhóm")
+        self.pick(b.group_list, group)
+        self.wait(lambda: b.active == group and not b._busy, "Chưa mở nhóm ở bên nhận")
+        self.qt.setActiveWindow(a)
+        a.composer.setFocus()
+        a.composer.setPlainText("Tin nhóm cần xác nhận")
+        a._activity_tick()
+        self.wait(lambda: "đang soạn" in b.typing_label.text(), "Thiếu typing trong nhóm")
+        self.wait(a.send_button.isEnabled, "Chưa gửi được tin nhóm")
+        a.send_button.click()
+        self.wait(lambda: any(row.get("content") == "Tin nhóm cần xác nhận" for row in b._rendered), "Thiếu tin nhóm")
+        self.qt.setActiveWindow(b)
+        b._activity_tick()
+        room = a.chat.group_manager.get_room(group[1])
+        self.wait(lambda: any(binh in row.get("read_by", []) for row in room.snapshot()["history"]), "Thiếu ACK nhóm")
+        self.wait(lambda: any("Đã xem: 1" in widget.text() for widget, _ in a._tx_labels.values()), "Thiếu số người xem nhóm")
+        row = next(row for row in room.snapshot()["history"] if row.get("content") == "Tin nhóm cần xác nhận")
+        self.assertEqual(row["read_by"], [binh])
+
+    def test_private_history_recovers_over_tcp_after_database_loss(self):
+        self.run_with_peers(self.run_history_recovery)
+
+    def run_history_recovery(self):
+        from protocol import encode_discovery_hello
+
+        profile = self.root / "profile-b"
+        a = self.make_peer("An", profile_dir=self.root / "profile-a")
+        b = self.make_peer("Bình", profile_dir=profile)
+        an, binh = a.chat.peer_id, b.chat.peer_id
+
+        def hello(receiver, sender):
+            receiver.chat.discovery._handle_packet(encode_discovery_hello(
+                sender.chat.peer_id, sender.chat.name, sender.chat.port), "127.0.0.1")
+
+        hello(a, b)
+        hello(b, a)
+        self.wait(lambda: binh in a.online and an in b.online, "Thiếu peer ban đầu")
+        self.pick(a.peer_list, ("peer", binh))
+        self.wait(lambda: binh in a.connected and not a._busy, "Chưa kết nối")
+        content = "Khôi phục cuộc trò chuyện từ máy bên kia"
+        a.composer.setPlainText(content)
+        self.wait(a.send_button.isEnabled, "Chưa cho phép gửi tin")
+        a.send_button.click()
+        self.wait(lambda: any(row["content"] == content for row in
+                              b.chat.chat_manager.get_history(an)), "Peer chưa nhận tin")
+        a.composer.setPlainText("Nháp vẫn đang gõ")
+        b.close()
+        self.wait(lambda: not b.isVisible() and binh not in a.connected, "Chưa đóng peer cũ")
+        (profile / "history.db").unlink()
+        new = self.make_peer("Bình", profile_dir=profile)
+        self.assertEqual(new.chat.peer_id, binh)
+        self.assertEqual(new.chat.chat_manager.get_history(an), [])
+        hello(a, new)
+        hello(new, a)
+        self.wait(a.reconnect_button.isEnabled, "Chưa bật reconnect")
+        a.reconnect_button.click()
+        self.wait(lambda: len(new.chat.chat_manager.get_history(an)) > 0, "Chưa đồng bộ lịch sử TCP")
+        self.wait(lambda: any(new.peer_list.item(i).data(Qt.ItemDataRole.UserRole) == ("peer", an)
+                              for i in range(new.peer_list.count())), "Thiếu hội thoại đã khôi phục")
+        self.assertEqual(new.chat.chat_manager.get_unread_count(an), 0)
+        self.pick(new.peer_list, ("peer", an))
+        self.wait(lambda: any(row["content"] == content for row in new._rendered),
+                  "GUI chưa hiển thị lịch sử vừa đồng bộ")
+        self.assertEqual(a.composer.toPlainText(), "Nháp vẫn đang gõ")
+        self.assertEqual(a.selected, ("peer", binh))
+
     def run_restart_flow(self):
         from protocol import encode_discovery_hello
 
@@ -156,6 +299,14 @@ class DesktopSmokeTests(unittest.TestCase):
             new = self.make_peer("Bình", profile_dir=profile)
         self.assertNotEqual(new.chat.port, b.chat.port)
         self.assertEqual(new.chat.peer_id, binh)
+        self.wait(lambda: binh not in a.connected, "Session cũ chưa đóng")
+        self.wait(lambda: any(new.peer_list.item(i).data(Qt.ItemDataRole.UserRole) == ("peer", an)
+                              for i in range(new.peer_list.count())), "Thiếu hội thoại đã lưu khi offline")
+        self.pick(new.peer_list, ("peer", an))
+        self.wait(lambda: any(m["content"] == "Lịch sử được giữ sau khi peer restart"
+                              for m in new._rendered), "Máy vừa restart không khôi phục lịch sử SQLite")
+        self.assertNotIn(an, new.online)
+
         hello(a, new)
         hello(new, a)
         self.wait(a.reconnect_button.isEnabled, "Không cho kết nối lại khi peer trở lại")

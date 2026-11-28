@@ -8,8 +8,9 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Callable
 
+from chat_activity import announce_read
 from peer_registry import PeerRegistry
-from protocol import (GROUP_MESSAGE_TYPES, GROUP_MESH_VERSION, TYPE_GROUP_LINK, TYPE_GROUP_LINK_ACCEPT, TYPE_GROUP_CHAT, TYPE_GROUP_CLOSE, TYPE_GROUP_DECLINE,
+from protocol import (UX_VERSION, TYPE_GROUP_TYPING, TYPE_GROUP_READ_RECEIPT, build_activity_message, GROUP_MESSAGE_TYPES, GROUP_MESH_VERSION, TYPE_GROUP_LINK, TYPE_GROUP_LINK_ACCEPT, TYPE_GROUP_CHAT, TYPE_GROUP_CLOSE, TYPE_GROUP_DECLINE,
                       TYPE_GROUP_INVITE, TYPE_GROUP_JOIN, TYPE_GROUP_LEAVE,
                       TYPE_GROUP_MEMBERS, TYPE_GROUP_FILE_ANNOUNCE, TYPE_GROUP_HISTORY, build_group_message,
                       build_group_history_chunks, validate_group_history,
@@ -191,7 +192,7 @@ class GroupChatManager:
             send_message(conn, build_group_message(TYPE_GROUP_INVITE,
                          room.group_id, self.self_id, group_name=room.name,
                          creator_id=room.creator_id, membership_id=room.membership_id,
-                         mesh_version=GROUP_MESH_VERSION))
+                         mesh_version=GROUP_MESH_VERSION, ux_version=UX_VERSION))
             conn.settimeout(GROUP_INVITE_TIMEOUT)
             reply = recv_frame(conn)
             if reply is None:
@@ -205,6 +206,7 @@ class GroupChatManager:
                 raise ValueError("GROUP_JOIN không khớp peer được mời")
             conn.settimeout(None)
             link = GroupLink(peer["peer_id"], conn, membership_id=reply["membership_id"])
+            link.ux_enabled = reply.get("ux_version") == UX_VERSION
             with room.lock:
                 history = self._register_link(room, link, admitted=True)
                 joined = True
@@ -245,6 +247,7 @@ class GroupChatManager:
         if history:
             self._merge_history(room, validate_group_history(history, group_id))
         link = GroupLink(inviter, conn, membership_id=opening["membership_id"])
+        link.ux_enabled = opening.get("ux_version") == UX_VERSION
         with room.lock:
             with self._lock:
                 duplicate = group_id in self._rooms or self._stop.is_set()
@@ -270,7 +273,7 @@ class GroupChatManager:
 
     def _reply_link(self, conn: socket.socket, room: GroupRoom, kind: str) -> None:
         send_message(conn, build_group_message(kind, room.group_id, self.self_id,
-                     membership_id=room.membership_id, mesh_version=GROUP_MESH_VERSION))
+                     membership_id=room.membership_id, mesh_version=GROUP_MESH_VERSION, ux_version=UX_VERSION))
         conn.settimeout(None)
 
     def _register_link(self, room: GroupRoom, link: GroupLink, *, admitted: bool = False) -> list[dict]:
@@ -330,7 +333,7 @@ class GroupChatManager:
                 self._invite_sockets.add(conn)
             conn.settimeout(GROUP_HANDSHAKE_TIMEOUT)
             send_message(conn, build_group_message(TYPE_GROUP_LINK, room.group_id, self.self_id,
-                         membership_id=room.membership_id, mesh_version=GROUP_MESH_VERSION))
+                         membership_id=room.membership_id, mesh_version=GROUP_MESH_VERSION, ux_version=UX_VERSION))
             reply = recv_frame(conn)
             if reply is None:
                 return
@@ -340,6 +343,7 @@ class GroupChatManager:
                 return
             conn.settimeout(None)
             candidate = GroupLink(peer_id, conn, membership_id=ticket)
+            candidate.ux_enabled = reply.get("ux_version") == UX_VERSION
             with room.lock:
                 history = self._register_link(room, candidate)
                 link = candidate
@@ -363,6 +367,7 @@ class GroupChatManager:
         if room is None or peer_id >= self.self_id:
             return False
         link = GroupLink(peer_id, conn, membership_id=ticket)
+        link.ux_enabled = opening.get("ux_version") == UX_VERSION
         with room.lock:
             if (room.closed or peer_id in room.links or peer_id in room.pending_invites
                     or room.roster.get(ticket) != peer_id or ticket in room.retired):
@@ -433,6 +438,29 @@ class GroupChatManager:
         for link, reason in rejected:
             self._drop_link(room, link, reason)
         return sent
+
+    def publish_activity(self, group_id: str, active: bool, msg_ids: list[str]) -> None:
+        """Cả hai: phát typing trực tiếp, gửi ACK đã xem riêng về tác giả của tin."""
+        room = self.get_room(group_id)
+        if room is None:
+            return
+        with room.lock:
+            links = list(room.links.values())
+            wanted = set(msg_ids)
+            by_sender = {}
+            for row in room.history:
+                if row.get("msg_id") in wanted and row.get("type") == TYPE_GROUP_CHAT:
+                    by_sender.setdefault(row["sender_id"], []).append(row["msg_id"])
+        typing = build_activity_message(self.self_id, active=active, group_id=group_id)
+        for link in links:
+            if not link.ux_enabled or link.closed.is_set():
+                continue
+            try:
+                link.enqueue(typing)
+            except OSError:
+                pass
+            announce_read(link, link.enqueue, self.self_id, by_sender.get(link.peer_id, []),
+                          group_id=group_id)
 
     def file_sender_ip(self, group_id: str) -> str:
         """Lấy IPv4 của giao diện đang dùng để kết nối với nhóm."""
@@ -529,7 +557,7 @@ class GroupChatManager:
         """Ghép lịch sử từ peer với bản cục bộ và loại bản trùng."""
         with room.lock:
             records, seen_ids, seen_files = [], set(), set()
-            for record in history + room.history:
+            for record in room.history + history:
                 if record["type"] == TYPE_GROUP_FILE_ANNOUNCE:
                     key = (record["sender_id"], record["transfer_id"])
                     if key in seen_files:
@@ -644,6 +672,23 @@ class GroupChatManager:
                 recorded = self._record(room, message)
             if recorded:
                 self._notify("file" if is_file else "message", room, message)
+        elif kind in (TYPE_GROUP_TYPING, TYPE_GROUP_READ_RECEIPT):
+            if not link.ux_enabled:
+                raise ValueError("Link nhóm chưa thỏa thuận tính năng UX")
+            if kind == TYPE_GROUP_TYPING:
+                self._notify("typing", room, {"peer_id": link.peer_id, "active": message["active"]})
+            else:
+                accepted = []
+                wanted = set(message["msg_ids"])
+                with room.lock:
+                    for row in room.history:
+                        if (row.get("msg_id") in wanted and row.get("sender_id") == self.self_id
+                                and row.get("type") == TYPE_GROUP_CHAT
+                                and link.peer_id not in row.get("read_by", [])):
+                            row["read_by"] = sorted(set(row.get("read_by", [])) | {link.peer_id})
+                            accepted.append(row["msg_id"])
+                if accepted:
+                    self._notify("read_receipt", room, {"peer_id": link.peer_id, "msg_ids": accepted})
         elif kind == TYPE_GROUP_HISTORY:
             self._receive_history(room, link, message)
         elif kind == TYPE_GROUP_MEMBERS:

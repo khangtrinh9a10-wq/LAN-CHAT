@@ -7,7 +7,8 @@ import time
 from typing import Any, Callable
 import uuid
 
-from protocol import describe_file, validate_chat_message
+from history_store import HistoryStore
+from protocol import describe_file, validate_chat_message, validate_private_history
 
 
 class ChatManager:
@@ -35,6 +36,9 @@ class ChatManager:
         self.self_name = self_name
         self._event_queue: queue.Queue | None = ui_queue if ui_queue is not None else event_queue
         self._tcp_sender = tcp_sender
+        self._store: HistoryStore | None = None
+        self._stored_ids: set[tuple[str, str]] = set()
+        self._known_peers: dict[str, dict] = {}
 
         # Trạng thái tin nhắn và hội thoại
         self._histories: dict[str, list[dict]] = {}
@@ -48,6 +52,116 @@ class ChatManager:
 
         # Khóa RLock bảo vệ toàn bộ dữ liệu nội bộ đa luồng
         self._lock = threading.RLock()
+
+    def open_history(self, path) -> None:
+        """Cả hai: khôi phục lịch sử trước khi mở mạng, gọi từ startup worker."""
+        with self._lock:
+            if self._store is not None:
+                return
+            store = HistoryStore(path, self._history_error)
+            self._histories = store.initial["histories"]
+            self._unread_counts = store.initial["unread"]
+            self._known_peers = store.initial["peers"]
+            self._stored_ids = {(peer_id, row["msg_id"])
+                                for peer_id, rows in self._histories.items() for row in rows}
+            for peer_id, rows in self._histories.items():
+                remote = next((row for row in reversed(rows)
+                               if row["sender_id"] == peer_id), {})
+                self._known_peers.setdefault(peer_id, {"peer_id": peer_id,
+                    "name": remote.get("sender_name", peer_id[:8]), "status": "offline"})
+            self._store = store
+
+    def _history_error(self, reason: str) -> None:
+        """Cả hai: thông báo lỗi ghi ổ đĩa cho CLI và GUI qua hàng đợi."""
+        self._push_event({"event": "HISTORY_ERROR", "reason": reason, "text": reason})
+
+    def close(self) -> None:
+        """Cả hai: chờ các bản ghi đang chờ được lưu khi thoát ứng dụng."""
+        with self._lock:
+            store, self._store = self._store, None
+        if store is not None:
+            store.close()
+
+    def remember_peer(self, peer_id: str, name: str) -> None:
+        """Cả hai: giữ tên peer đã biết theo ID để hiển thị khi offline."""
+        with self._lock:
+            previous = self._known_peers.get(peer_id)
+            if previous is not None and previous["name"] == name:
+                return
+            self._known_peers[peer_id] = {"peer_id": peer_id, "name": name, "status": "offline"}
+            if self._store is not None:
+                self._store.save_peer(peer_id, name)
+
+    def get_known_peers(self) -> dict[str, dict]:
+        """Cả hai: trả bản sao peer đã biết, không dùng làm địa chỉ kết nối."""
+        with self._lock:
+            return {key: dict(value) for key, value in self._known_peers.items()}
+
+    def _persist_record(self, record: dict) -> None:
+        """Cả hai: xếp bản sao lịch sử riêng lên worker SQLite trong thứ tự lock."""
+        if self._store is not None and "group_id" not in record:
+            peer_id = record["conversation_id"]
+            self._stored_ids.add((peer_id, record["msg_id"]))
+            self._store.save_message(record, self._unread_counts.get(peer_id, 0))
+
+    def set_message_state(self, peer_id: str, msg_id: str, state: str, reason=None) -> None:
+        """Client: lưu kết quả TCPWriter theo msg_id, gồm queued/sent/failed."""
+        with self._lock:
+            record = next((row for row in reversed(self._histories.get(peer_id, []))
+                           if row["msg_id"] == msg_id), None)
+            if record is not None:
+                record.update(tx_state=state, tx_reason=reason)
+                self._persist_record(record)
+
+    def record_read_receipt(self, peer_id: str, msg_ids: list[str]) -> list[str]:
+        """Client: lưu ACK thật cho tin do mình gửi, bỏ qua msg_id lạ."""
+        with self._lock:
+            accepted = []
+            wanted = set(msg_ids)
+            for row in self._histories.get(peer_id, []):
+                if (row["msg_id"] in wanted and row["sender_id"] == self.self_peer_id
+                        and row.get("kind") == "text" and peer_id not in row.get("read_by", [])):
+                    row["read_by"] = sorted(set(row.get("read_by", [])) | {peer_id})
+                    self._persist_record(row)
+                    accepted.append(row["msg_id"])
+            return accepted
+
+    def export_private_history(self, peer_id: str) -> list[dict]:
+        """Cả hai: xuất đúng hội thoại riêng, giữ nội dung và định danh lịch sử."""
+        with self._lock:
+            records = []
+            for row in self._histories.get(peer_id, []):
+                if (row.get("kind") not in ("text", "file") or "group_id" in row
+                        or row.get("tx_state") in ("queued", "failed")):
+                    continue
+                recipient = peer_id if row["sender_id"] == self.self_peer_id else self.self_peer_id
+                records.append(dict(row, recipient_id=recipient))
+            return validate_private_history(records, self.self_peer_id, peer_id)
+
+    def merge_private_history(self, peer_id: str, history: list[dict]) -> int:
+        """Cả hai: ghép tin thiếu, giữ bản cục bộ và unread, lưu SQLite nguyên tử."""
+        validated = validate_private_history(history, self.self_peer_id, peer_id)
+        with self._lock:
+            records = {row["msg_id"]: dict(row) for row in self._histories.get(peer_id, [])}
+            added = 0
+            for item in validated:
+                if item["msg_id"] in records:
+                    continue
+                mine = item["sender_id"] == self.self_peer_id
+                record = {key: value for key, value in item.items() if key != "recipient_id"}
+                record.update(conversation_id=peer_id, is_self=mine, is_me=mine)
+                records[record["msg_id"]] = record
+                self._record_seen_msg_id(record["msg_id"])
+                if not mine:
+                    self.remember_peer(peer_id, record["sender_name"])
+                added += 1
+            if added:
+                ordered = sorted(records.values(), key=lambda row: (row["timestamp"], row["msg_id"]))
+                self._histories[peer_id] = ordered
+                if self._store is not None:
+                    self._stored_ids.update((peer_id, row["msg_id"]) for row in ordered)
+                    self._store.replace_history(peer_id, ordered, self._unread_counts.get(peer_id, 0))
+            return added
 
     @property
     def event_queue(self) -> queue.Queue | None:
@@ -99,6 +213,8 @@ class ChatManager:
         with self._lock:
             self._active_conversation_id = conversation_id
             self._unread_counts[conversation_id] = 0
+            if self._store is not None:
+                self._store.set_unread(conversation_id, 0)
             # GUI chỉ đổi trạng thái đọc; lịch sử được lấy trên snapshot worker.
             history_copy = ([dict(m) for m in self._histories.get(conversation_id, [])]
                             if include_history else [])
@@ -173,9 +289,13 @@ class ChatManager:
             "kind": "text",
         }
 
+        if is_group:
+            record["group_id"] = conversation_id
+        record["tx_state"] = "queued"
         with self._lock:
             self._record_seen_msg_id(msg_id)
             self._histories.setdefault(conversation_id, []).append(record)
+            self._persist_record(record)
             is_active = (conversation_id == self._active_conversation_id)
 
             self._push_event({
@@ -215,6 +335,7 @@ class ChatManager:
                 hist[-1]["kind"] = "file"
                 hist[-1]["file_name"] = file_name
                 hist[-1]["file_size"] = file_size
+                self._persist_record(hist[-1])
 
         return packet
 
@@ -283,6 +404,8 @@ class ChatManager:
             "is_me": False,
             "kind": kind,
         }
+        if validated.get("group_id"):
+            record["group_id"] = validated["group_id"]
         return self._record_incoming(conversation_id, record)
 
     def _record_incoming(self, conversation_id: str, record: dict) -> dict | None:
@@ -290,9 +413,12 @@ class ChatManager:
         msg_id = record["msg_id"]
         with self._lock:
             # Atomic Check-Then-Act: chống lặp tin nhắn
-            if msg_id in self._seen_msg_set:
+            if (msg_id in self._seen_msg_set
+                    or (conversation_id, msg_id) in self._stored_ids):
                 return None
             self._record_seen_msg_id(msg_id)
+            if record["sender_id"] == conversation_id:
+                self.remember_peer(conversation_id, record["sender_name"])
 
             self._histories.setdefault(conversation_id, []).append(record)
             is_active = (conversation_id == self._active_conversation_id)
@@ -321,6 +447,7 @@ class ChatManager:
                     "unread_count": current_unread,
                 })
 
+            self._persist_record(record)
             return dict(record)
 
     def record_private_file(self, peer_id: str, metadata: dict, sender_name: str,
@@ -334,7 +461,10 @@ class ChatManager:
         if not outgoing:
             return self._record_incoming(peer_id, record) is not None
         with self._lock:
+            if (peer_id, record["msg_id"]) in self._stored_ids:
+                return False
             self._histories.setdefault(peer_id, []).append(record)
+            self._persist_record(record)
         return True
 
     def set_file_status(self, key: tuple[str, str], status: str) -> None:
@@ -342,10 +472,10 @@ class ChatManager:
         with self._lock:
             self._file_statuses[key] = status
 
-    def begin_file_download(self, key: tuple[str, str]) -> bool:
+    def begin_file_download(self, key: tuple[str, str], *, retry: bool = False) -> bool:
         """Chỉ nhận một lượt tải cho mỗi người gửi và ID tệp."""
         with self._lock:
-            if key in self._file_statuses:
+            if key in self._file_statuses and not (retry and self._file_statuses[key] == "Tải lỗi"):
                 return False
             self._file_statuses[key] = "Đang tải"
             return True
@@ -385,6 +515,7 @@ class ChatManager:
         with self._lock:
             self._record_seen_msg_id(msg_id)
             self._histories.setdefault(conversation_id, []).append(record)
+            self._persist_record(record)
 
             if self._active_conversation_id == conversation_id:
                 self._push_event({
@@ -442,6 +573,9 @@ class ChatManager:
         with self._lock:
             self._histories.pop(conversation_id, None)
             self._unread_counts.pop(conversation_id, None)
+            self._stored_ids = {key for key in self._stored_ids if key[0] != conversation_id}
+            if self._store is not None:
+                self._store.clear_conversation(conversation_id)
             self._push_event({
                 "event": "UNREAD_UPDATED",
                 "conversation_id": conversation_id,

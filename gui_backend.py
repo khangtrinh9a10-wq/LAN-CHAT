@@ -7,7 +7,9 @@ import threading
 import time
 import uuid
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, QTimer, QSize, Qt, Signal
+from PySide6.QtGui import QImage, QImageReader
+from pathlib import Path
 
 from app import ChatApp
 from group_chat import GROUP_INVITE_TIMEOUT
@@ -31,6 +33,7 @@ class GuiBackend(QObject):
     busy = Signal(bool)
     error = Signal(str)
     stopped = Signal()
+    thumbnail = Signal(str, QImage)
 
     def __init__(self, name: str, port: int, broadcast: str, downloads_dir: str, *, profile_dir=None) -> None:
         super().__init__()
@@ -39,6 +42,11 @@ class GuiBackend(QObject):
                             profile_dir=profile_dir)
         self._commands = ThreadPoolExecutor(max_workers=1, thread_name_prefix="GUI-command")
         self._reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="GUI-snapshot")
+        self._previews = ThreadPoolExecutor(max_workers=1, thread_name_prefix="GUI-thumbnail")
+        self._activity_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="GUI-activity")
+        self._activity_job = None
+        self._activity_latest = {}
+        self._thumbnail_jobs = {}
         self._jobs = []
         self._read_job: Future | None = None
         self._shutdown_job: Future | None = None
@@ -133,11 +141,35 @@ class GuiBackend(QObject):
         for record in history[-limit:]:
             record["display"] = chat.chat_manager.history_content(record)
             selected_history.append(record)
-        return {"previews": chat.chat_manager.get_previews(), "view": view, "limit": limit, "revision": revision, "peers": peers, "rooms": rooms, "connected": connected,
+        return {"known_peers": chat.chat_manager.get_known_peers(),
+                "previews": chat.chat_manager.get_previews(), "view": view, "limit": limit, "revision": revision, "peers": peers, "rooms": rooms, "connected": connected,
                 "active": ("group", active_group) if active_group else
                           ("peer", active_peer) if active_peer else None,
                 "unread": chat.chat_manager.get_all_unread_counts(),
                 "messages": selected_history, "history_size": len(history)}
+
+    def post_activity(self, conversation, active: bool, msg_ids) -> None:
+        """GUI: gộp trạng thái mới nhất, tránh xếp nhiều thao tác soạn tin cũ."""
+        if not self._closing and conversation is not None:
+            self._activity_latest[conversation] = active, list(msg_ids)
+
+    def request_preview(self, path: str) -> None:
+        """GUI: giải mã ảnh trên snapshot worker và trả QImage về Qt thread."""
+        if (self._closing or path in self._thumbnail_jobs or len(self._thumbnail_jobs) >= 32
+                or Path(path).suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")):
+            return
+        self._thumbnail_jobs[path] = self._previews.submit(self._read_thumbnail, path)
+
+    @staticmethod
+    def _read_thumbnail(path):
+        """GUI: giới hạn kích thước ảnh giải mã để giữ bộ nhớ và giao diện ổn định."""
+        reader = QImageReader(path)
+        reader.setAutoTransform(True)
+        size = reader.size()
+        if not size.isValid() or size.width() * size.height() > 40_000_000:
+            return QImage()
+        reader.setScaledSize(size.scaled(QSize(240, 180), Qt.AspectRatioMode.KeepAspectRatio))
+        return reader.read()
 
     def set_auto_accept_invites(self, enabled: bool) -> None:
         """Chọn tự nhận lời mời như CLI hoặc phản hồi thủ công."""
@@ -193,7 +225,7 @@ class GuiBackend(QObject):
                 self.stopped.emit()
             return
         # Mỗi chuyển trạng thái đã quan sát làm snapshot đang đọc mất hiệu lực.
-        structural_events = {"PEER_PRESENCE", "TCP_STATE", "PEER_DISCONNECTED"}
+        structural_events = {"PEER_PRESENCE", "TCP_STATE", "PEER_DISCONNECTED", "PRIVATE_HISTORY_SYNC", "MESSAGE_READ"}
         for _ in range(160):
             try:
                 item = self.chat.ui_queue.get_nowait()
@@ -206,6 +238,24 @@ class GuiBackend(QObject):
                 self._revision += 1
                 self._next_poll = 0.0
             self.event.emit(item)
+        if self._activity_job is None or self._activity_job.done():
+            if self._activity_job is not None:
+                try:
+                    self._activity_job.result()
+                except (OSError, ValueError):
+                    pass
+                self._activity_job = None
+            if self._ready and self._activity_latest:
+                conversation = next(iter(self._activity_latest))
+                active, ids = self._activity_latest.pop(conversation)
+                self._activity_job = self._activity_worker.submit(self.chat.publish_activity, conversation, active, ids)
+        for path, job in list(self._thumbnail_jobs.items()):
+            if job.done():
+                del self._thumbnail_jobs[path]
+                try:
+                    self.thumbnail.emit(path, job.result())
+                except (OSError, ValueError):
+                    pass
         pending_jobs, self._jobs = self._jobs, []
         finished = False
         for job, label, done, failed in pending_jobs:
@@ -254,4 +304,9 @@ class GuiBackend(QObject):
         for job, *_ in self._jobs:
             job.cancel()
         self._reader.submit(self.chat.group_manager.cancel_pending_invites)
-        self._shutdown_job = self._commands.submit(self.chat.stop)
+        self._shutdown_job = self._commands.submit(self._stop_backend)
+
+    def _stop_backend(self):
+        self._activity_worker.shutdown(wait=True, cancel_futures=True)
+        self._previews.shutdown(wait=True, cancel_futures=True)
+        self.chat.stop()

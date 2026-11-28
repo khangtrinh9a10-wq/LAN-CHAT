@@ -15,6 +15,7 @@ Kiến trúc:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import dataclasses
 import hashlib
 import json
@@ -38,6 +39,32 @@ FILE_SOCKET_TIMEOUT = 15.0   # 15 giây timeout cho socket truyền file
 FILE_MAGIC_HEADER = b"LANC_FILE_V1"
 
 _download_paths_lock = threading.Lock()
+
+
+@contextmanager
+def _lock_partial(path):
+    """Cả hai: giữ độc quyền phần tải dở giữa nhiều profile hoặc process."""
+    locks_dir = os.path.join(tempfile.gettempdir(), "LAN-CHAT-file-locks")
+    os.makedirs(locks_dir, exist_ok=True)
+    lock_name = hashlib.sha256(os.path.normcase(os.path.abspath(path)).encode()).hexdigest() + ".lock"
+    handle = open(os.path.join(locks_dir, lock_name), "a+b")
+    acquired = False
+    try:
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        acquired = True
+        yield
+    except OSError as exc:
+        if not acquired:
+            raise FileTransferError("Tệp đang được tải bởi một phiên khác") from exc
+        raise
+    finally:
+        handle.close()
 
 
 class FileTransferError(Exception):
@@ -325,6 +352,9 @@ class FileServer:
             file_path = file_entry["path"]
             metadata: FileMetadata = file_entry["metadata"]
             file_name = metadata.file_name
+            offset = request.get("offset", 0)
+            if type(offset) is not int or not 0 <= offset <= metadata.file_size:
+                raise FileTransferError("Offset tải tiếp không hợp lệ")
 
             # 3. Phản hồi xác nhận sẵn sàng truyền file
             resp = {
@@ -333,12 +363,15 @@ class FileServer:
                 "file_name": metadata.file_name,
                 "file_size": metadata.file_size,
                 "sha256": metadata.sha256,
+                "offset": offset,
             }
             # 4. Bắt đầu stream dữ liệu nhị phân nguyên bản (Raw Binary Stream)
             last_percent = -10
             with open(file_path, "rb") as f:
                 if os.fstat(f.fileno()).st_size != metadata.file_size:
                     raise FileTransferError("Kích thước tệp đã thay đổi. Hãy chia sẻ lại.")
+                f.seek(offset)
+                bytes_sent = offset
                 response_started = True
                 self._send_json(conn, resp)
                 while bytes_sent < metadata.file_size and not self._stop_event.is_set():
@@ -469,7 +502,8 @@ class FileDownloader:
     - Tính mã băm SHA-256 song song trong lúc nhận dữ liệu.
     - So khớp SHA-256 sau khi nhận xong:
         + Nếu khớp: Đổi tên thành file chính thức trong downloads/.
-        + Nếu lỗi: Xóa file .part và ném ngoại lệ FileIntegrityError.
+        + SHA-256 sai: xóa phần tải dở và báo FileIntegrityError.
+        + Khi resume=True: giữ phần đã nhận nếu mất mạng, gửi offset khi tải lại.
     """
 
     @staticmethod
@@ -478,23 +512,49 @@ class FileDownloader:
         target_dir: str = DEFAULT_DOWNLOADS_DIR,
         on_progress: Optional[Callable[[int, int], None]] = None,
         cancel_event: Optional[threading.Event] = None,
+        resume: bool = False,
     ) -> str:
         """Tải tệp tin đồng bộ (Blocking). Trả về đường dẫn tệp hoàn tất trên đĩa."""
         raw_metadata = metadata if isinstance(metadata, dict) else metadata.to_dict()
         metadata = FileMetadata.from_dict(build_file_announcement(raw_metadata)["file_metadata"])
         os.makedirs(target_dir, exist_ok=True)
         part_path = None
+        guard = None
+        offset = 0
+        hasher = hashlib.sha256()
+        if resume:
+            identity = f"{metadata.sender_id}:{metadata.transfer_id}:{metadata.sha256}"
+            part_path = os.path.join(target_dir, hashlib.sha256(identity.encode()).hexdigest() + ".part")
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.settimeout(FILE_SOCKET_TIMEOUT)
 
         try:
+            if resume:
+                guard = _lock_partial(part_path)
+                guard.__enter__()
+                offset = os.path.getsize(part_path) if os.path.exists(part_path) else 0
+                if offset > metadata.file_size:
+                    with open(part_path, "wb"):
+                        pass
+                    offset = 0
+            if offset:
+                with open(part_path, "rb") as prefix:
+                    remaining = offset
+                    while remaining:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise FileTransferError("Đã hủy tải tệp")
+                        block = prefix.read(min(FILE_CHUNK_SIZE, remaining))
+                        if not block:
+                            raise FileTransferError("Phần tải dở đã thay đổi")
+                        hasher.update(block)
+                        remaining -= len(block)
             if isinstance(cancel_event, _DownloadCancellation):
                 cancel_event.attach(sock)
             sock.connect((metadata.sender_ip, metadata.sender_port))
 
             # 1. Gửi yêu cầu kéo tệp (Header 4 byte + JSON UTF-8)
-            req = {"action": "PULL", "transfer_id": metadata.transfer_id}
+            req = {"action": "PULL", "transfer_id": metadata.transfer_id, "offset": offset}
             req_bytes = json.dumps(req).encode("utf-8")
             sock.sendall(struct.pack("!I", len(req_bytes)) + req_bytes)
 
@@ -522,12 +582,24 @@ class FileDownloader:
             if response.get("status") != "OK":
                 raise FileNotFoundTransferError(response.get("message", "Lỗi tải tệp"))
 
+            accepted = response.get("offset", 0)
+            if type(accepted) is not int or accepted not in (0, offset):
+                raise FileTransferError("Server phản hồi offset tải tiếp không hợp lệ")
+            if "file_size" in response and response["file_size"] != metadata.file_size:
+                raise FileTransferError("Kích thước tệp trên server đã thay đổi")
+            if "sha256" in response and (not isinstance(response["sha256"], str)
+                                           or response["sha256"].lower() != metadata.sha256.lower()):
+                raise FileIntegrityError("SHA-256 metadata trên server không khớp")
+            if accepted == 0:
+                hasher = hashlib.sha256()
+            offset = accepted
             # 3. Stream dữ liệu nhị phân về đĩa và tính SHA-256
-            hasher = hashlib.sha256()
-            bytes_received = 0
-
-            with tempfile.NamedTemporaryFile(mode="wb", dir=target_dir,
-                                             suffix=".part", delete=False) as f:
+            bytes_received = offset
+            if on_progress:
+                on_progress(bytes_received, metadata.file_size)
+            partial = (open(part_path, "ab" if offset else "wb") if resume else
+                       tempfile.NamedTemporaryFile(mode="wb", dir=target_dir, suffix=".part", delete=False))
+            with partial as f:
                 part_path = f.name
                 while bytes_received < metadata.file_size:
                     if cancel_event and cancel_event.is_set():
@@ -564,8 +636,9 @@ class FileDownloader:
                 os.rename(part_path, final_path)
             return final_path
 
-        except Exception:
-            if part_path is not None:
+        except Exception as exc:
+            if part_path is not None and (not resume or isinstance(exc, FileIntegrityError)
+                                         or (cancel_event is not None and cancel_event.is_set())):
                 try:
                     os.remove(part_path)
                 except OSError:
@@ -575,6 +648,8 @@ class FileDownloader:
             if isinstance(cancel_event, _DownloadCancellation):
                 cancel_event.detach()
             sock.close()
+            if guard is not None:
+                guard.__exit__(None, None, None)
 
     @staticmethod
     def download_async(
@@ -583,6 +658,7 @@ class FileDownloader:
         on_progress: Optional[Callable[[int, int], None]] = None,
         on_complete: Optional[Callable[[str], None]] = None,
         on_error: Optional[Callable[[Exception], None]] = None,
+        resume: bool = False,
     ) -> tuple[threading.Thread, threading.Event]:
         """Tải tệp tin bất đồng bộ trên một worker thread riêng để không chặn UI/CLI."""
         cancel_event = _DownloadCancellation()
@@ -593,7 +669,7 @@ class FileDownloader:
                     metadata,
                     target_dir=target_dir,
                     on_progress=on_progress,
-                    cancel_event=cancel_event,
+                    cancel_event=cancel_event, resume=resume,
                 )
             except Exception as exc:
                 if on_error:
@@ -678,18 +754,17 @@ class FileTransferManager:
         on_progress: Optional[Callable[[int, int], None]] = None,
         on_complete: Optional[Callable[[str], None]] = None,
         on_error: Optional[Callable[[Exception], None]] = None,
+        resume: bool = False,
     ) -> tuple[threading.Thread, threading.Event]:
         """Tự động tải tệp tin chạy ngầm về thư mục downloads/ khi nhận được thông báo."""
         meta = build_file_announcement(file_metadata_dict)["file_metadata"]
         key = (meta["sender_id"], meta["transfer_id"])
 
         def finish(callback, result):
-            try:
-                if callback is not None:
-                    callback(result)
-            finally:
-                with self._lock:
-                    self._active_downloads.pop(key, None)
+            with self._lock:
+                self._active_downloads.pop(key, None)
+            if callback is not None:
+                callback(result)
 
         with self._lock:
             if self._closed:
@@ -697,7 +772,7 @@ class FileTransferManager:
             if key in self._active_downloads:
                 return self._active_downloads[key]
             download = FileDownloader.download_async(
-                metadata=meta, target_dir=self.downloads_dir,
+                metadata=meta, target_dir=self.downloads_dir, resume=resume,
                 on_progress=on_progress,
                 on_complete=lambda path: finish(on_complete, path),
                 on_error=lambda error: finish(on_error, error),

@@ -10,11 +10,21 @@ import struct
 
 from config import BUFFER_SIZE, MAX_FRAME_SIZE
 
+UX_VERSION = 1
+TYPE_TYPING = "TYPING"
+TYPE_READ_RECEIPT = "READ_RECEIPT"
+TYPE_GROUP_TYPING = "GROUP_TYPING"
+TYPE_GROUP_READ_RECEIPT = "GROUP_READ_RECEIPT"
+ACTIVITY_TYPES = (TYPE_TYPING, TYPE_READ_RECEIPT, TYPE_GROUP_TYPING, TYPE_GROUP_READ_RECEIPT)
 TYPE_CHAT = "CHAT"
 TYPE_CHAT_OPEN = "CHAT_OPEN"
 TYPE_CHAT_ACCEPT = "CHAT_ACCEPT"
 TYPE_CHAT_REJECT = "CHAT_REJECT"
 TYPE_CHAT_CLOSE = "CHAT_CLOSE"
+TYPE_CHAT_HISTORY = "CHAT_HISTORY"
+PRIVATE_HISTORY_VERSION = 1
+PRIVATE_HISTORY_CHUNK_SIZE = min(32768, (MAX_FRAME_SIZE - 2048) // 2)
+MAX_PRIVATE_HISTORY_SIZE = 64 * 1024 * 1024
 TYPE_TCP_PING = "TCP_PING"
 TYPE_TCP_PONG = "TCP_PONG"
 TYPE_GROUP_INVITE = "GROUP_INVITE"
@@ -36,7 +46,7 @@ GROUP_MESSAGE_TYPES = frozenset((TYPE_GROUP_INVITE, TYPE_GROUP_JOIN,
                                  TYPE_GROUP_DECLINE, TYPE_GROUP_MEMBERS,
                                  TYPE_GROUP_CHAT, TYPE_GROUP_LEAVE,
                                  TYPE_GROUP_CLOSE, TYPE_GROUP_FILE_ANNOUNCE, TYPE_GROUP_HISTORY,
-                                 TYPE_GROUP_LINK, TYPE_GROUP_LINK_ACCEPT))
+                                 TYPE_GROUP_LINK, TYPE_GROUP_LINK_ACCEPT, TYPE_GROUP_TYPING, TYPE_GROUP_READ_RECEIPT))
 
 
 def build_hello_message(peer_id: str, name: str, tcp_port: int,
@@ -84,9 +94,14 @@ def build_chat_message(sender_id: str, content: str) -> dict:
                                   "content": content})
 
 
-def build_chat_control(message_type: str, peer_id: str, reason: str = "") -> dict:
+def build_chat_control(message_type: str, peer_id: str, reason: str = "", *,
+                       history_version: int | None = None, ux_version: int | None = None) -> dict:
     """Cả hai: tạo CHAT_OPEN, CHAT_ACCEPT, CHAT_REJECT hoặc CHAT_CLOSE."""
     message = {"type": message_type, "peer_id": peer_id}
+    if ux_version is not None:
+        message["ux_version"] = ux_version
+    if history_version is not None:
+        message["history_version"] = history_version
     if message_type == TYPE_CHAT_REJECT:
         message["reason"] = reason
     return validate_tcp_message(message)
@@ -112,6 +127,10 @@ def validate_tcp_message(message: dict) -> dict:
     message_type = message.get("type")
     if message_type == TYPE_CHAT:
         return validate_chat_message(message)
+    if message_type in ACTIVITY_TYPES:
+        return validate_activity_message(message)
+    if message_type == TYPE_CHAT_HISTORY:
+        return validate_private_history_frame(message)
     if message_type in (TYPE_TCP_PING, TYPE_TCP_PONG):
         token = message.get("token")
         if not isinstance(token, str) or not 1 <= len(token) <= 64:
@@ -126,9 +145,119 @@ def validate_tcp_message(message: dict) -> dict:
         raise ValueError("Loại thông điệp TCP không hợp lệ")
     if not isinstance(message.get("peer_id"), str) or not message["peer_id"]:
         raise ValueError("peer_id phải là chuỗi không rỗng")
+    if "ux_version" in message and (type(message["ux_version"]) is not int or message["ux_version"] < 0):
+        raise ValueError("Phiên bản UX không hợp lệ")
+    if "history_version" in message and (type(message["history_version"]) is not int
+                                          or message["history_version"] < 0):
+        raise ValueError("Phiên bản đồng bộ lịch sử không hợp lệ")
     if message_type == TYPE_CHAT_REJECT and not isinstance(message.get("reason"), str):
         raise ValueError("CHAT_REJECT cần reason dạng chuỗi")
     return message
+
+
+def build_activity_message(peer_id: str, *, active=None, msg_ids=None, group_id=None) -> dict:
+    """Cả hai: tạo chỉ báo soạn tin hoặc xác nhận đã xem từ người nhận."""
+    kind = TYPE_TYPING if active is not None else TYPE_READ_RECEIPT
+    if group_id is not None:
+        kind = TYPE_GROUP_TYPING if active is not None else TYPE_GROUP_READ_RECEIPT
+    message = {"type": kind, "peer_id": peer_id}
+    if group_id is not None:
+        message["group_id"] = group_id
+    message.update({"active": active} if active is not None else {"msg_ids": msg_ids})
+    return validate_activity_message(message)
+
+
+def validate_activity_message(message: dict) -> dict:
+    """Cả hai: giới hạn dữ liệu UX và kiểm tra phạm vi riêng/nhóm."""
+    if not isinstance(message.get("peer_id"), str) or not message["peer_id"]:
+        raise ValueError("Thông báo UX thiếu peer_id")
+    grouped = message["type"] in (TYPE_GROUP_TYPING, TYPE_GROUP_READ_RECEIPT)
+    if grouped:
+        if not isinstance(message.get("group_id"), str) or not message["group_id"]:
+            raise ValueError("Thông báo UX nhóm thiếu group_id")
+    elif "group_id" in message:
+        raise ValueError("Thông báo UX riêng chứa group_id")
+    if message["type"] in (TYPE_TYPING, TYPE_GROUP_TYPING):
+        if type(message.get("active")) is not bool:
+            raise ValueError("TYPING cần active kiểu bool")
+    else:
+        ids = message.get("msg_ids")
+        if (not isinstance(ids, list) or not 1 <= len(ids) <= 100
+                or any(not isinstance(key, str) or not 1 <= len(key) <= 512 for key in ids)
+                or len(set(ids)) != len(ids)):
+            raise ValueError("READ_RECEIPT cần tối đa 100 msg_id khác nhau")
+    return message
+
+
+def validate_private_history_frame(message: dict) -> dict:
+    """Cả hai: kiểm tra định danh, thứ tự và kích thước chunk lịch sử riêng."""
+    for key in ("peer_id", "recipient_id", "sync_id"):
+        if not isinstance(message.get(key), str) or not 1 <= len(message[key]) <= 128:
+            raise ValueError(f"CHAT_HISTORY thiếu {key} hợp lệ")
+    if type(message.get("sequence")) is not int or message["sequence"] < 0:
+        raise ValueError("CHAT_HISTORY cần sequence không âm")
+    if type(message.get("final")) is not bool:
+        raise ValueError("CHAT_HISTORY cần final dạng bool")
+    data = message.get("data")
+    if (not isinstance(data, str) or not 0 < len(data) <= PRIVATE_HISTORY_CHUNK_SIZE
+            or not data.isascii()):
+        raise ValueError("Chunk lịch sử riêng không hợp lệ")
+    if "error" in message and (not isinstance(message["error"], str)
+            or not 1 <= len(message["error"]) <= 512 or not message["final"]
+            or message["sequence"] != 0 or data != "[]"):
+        raise ValueError("Thông báo lỗi lịch sử riêng không hợp lệ")
+    return message
+
+
+def validate_private_history(history: list, first_id: str, second_id: str) -> list[dict]:
+    """Cả hai: chỉ nhận bản ghi thuộc đúng hai peer, chuẩn hóa dữ liệu được chia sẻ."""
+    if not isinstance(history, list):
+        raise ValueError("Lịch sử riêng phải là danh sách")
+    records = []
+    participants = {first_id, second_id}
+    for item in history:
+        if not isinstance(item, dict) or "group_id" in item or "file_metadata" in item:
+            raise ValueError("Lịch sử riêng chứa bản ghi sai phạm vi")
+        if (not isinstance(item.get("sender_id"), str) or not isinstance(item.get("recipient_id"), str)
+                or item["sender_id"] not in participants or item["recipient_id"] not in participants
+                or item["sender_id"] == item["recipient_id"]):
+            raise ValueError("Lịch sử riêng không khớp hai peer")
+        for key in ("msg_id", "sender_name"):
+            if not isinstance(item.get(key), str) or not 1 <= len(item[key]) <= 512:
+                raise ValueError(f"Lịch sử riêng thiếu {key}")
+        if item.get("kind") not in ("text", "file") or not isinstance(item.get("content"), str):
+            raise ValueError("Nội dung lịch sử riêng không hợp lệ")
+        timestamp = item.get("timestamp")
+        try:
+            valid_time = type(timestamp) in (int, float) and math.isfinite(timestamp) and timestamp >= 0
+        except OverflowError:
+            valid_time = False
+        if not valid_time:
+            raise ValueError("Timestamp lịch sử riêng không hợp lệ")
+        record = {key: item[key] for key in ("msg_id", "sender_id", "recipient_id", "sender_name",
+                                             "content", "timestamp", "kind")}
+        if "transfer_id" in item:
+            transfer_id = item["transfer_id"]
+            if (record["kind"] != "file" or not isinstance(transfer_id, str)
+                    or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", transfer_id)
+                    or record["msg_id"] != f"file:{record['sender_id']}:{transfer_id}"):
+                raise ValueError("Bản ghi tệp lịch sử không hợp lệ")
+            record["transfer_id"] = transfer_id
+        records.append(record)
+    return records
+
+
+def build_private_history_chunks(peer_id: str, recipient_id: str, sync_id: str, history: list[dict]):
+    """Cả hai: chia snapshot lịch sử thành frame JSON nhỏ có sequence và final."""
+    data = json.dumps(validate_private_history(history, peer_id, recipient_id), ensure_ascii=True,
+                      separators=(",", ":"), allow_nan=False)
+    if len(data) > MAX_PRIVATE_HISTORY_SIZE:
+        raise ValueError("Lịch sử riêng vượt giới hạn đồng bộ 64 MiB")
+    for sequence, start in enumerate(range(0, len(data), PRIVATE_HISTORY_CHUNK_SIZE)):
+        yield validate_tcp_message({"type": TYPE_CHAT_HISTORY, "peer_id": peer_id,
+            "recipient_id": recipient_id, "sync_id": sync_id, "sequence": sequence,
+            "data": data[start:start + PRIVATE_HISTORY_CHUNK_SIZE],
+            "final": start + PRIVATE_HISTORY_CHUNK_SIZE >= len(data)})
 
 
 def _valid_membership_id(value) -> bool:
@@ -140,6 +269,8 @@ def validate_group_message(message: dict) -> dict:
     if not isinstance(message, dict):
         raise ValueError("Thông điệp nhóm phải là JSON object")
     message_type = message.get("type")
+    if message_type in (TYPE_GROUP_TYPING, TYPE_GROUP_READ_RECEIPT):
+        return validate_activity_message(message)
     if message_type == TYPE_GROUP_FILE_ANNOUNCE:
         return validate_file_announcement(message)
     if not isinstance(message_type, str) or message_type not in GROUP_MESSAGE_TYPES:
@@ -149,6 +280,8 @@ def validate_group_message(message: dict) -> dict:
     identity_key = "sender_id" if message_type == TYPE_GROUP_CHAT else "peer_id"
     if not isinstance(message.get(identity_key), str) or not message[identity_key]:
         raise ValueError(f"{identity_key} phải là chuỗi không rỗng")
+    if "ux_version" in message and (type(message["ux_version"]) is not int or message["ux_version"] < 0):
+        raise ValueError("Phiên bản UX nhóm không hợp lệ")
     if message_type in (TYPE_GROUP_INVITE, TYPE_GROUP_JOIN, TYPE_GROUP_LINK, TYPE_GROUP_LINK_ACCEPT):
         if type(message.get("mesh_version")) is not int or message["mesh_version"] != GROUP_MESH_VERSION:
             raise ValueError("Phiên bản giao thức nhóm không tương thích")

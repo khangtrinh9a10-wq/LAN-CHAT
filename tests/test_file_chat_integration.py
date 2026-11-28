@@ -149,7 +149,7 @@ class FileChatIntegrationTests(unittest.TestCase):
         release = threading.Event()
         original_download = FileDownloader.download_sync
 
-        def download_with_pause(meta, *, target_dir, on_progress, cancel_event):
+        def download_with_pause(meta, *, target_dir, on_progress, cancel_event, resume=False):
             def progress(current, total):
                 if current == total:
                     on_progress(current, total)
@@ -159,7 +159,7 @@ class FileChatIntegrationTests(unittest.TestCase):
                             raise TimeoutError("Hết thời gian chờ kiểm thử chat")
                 else:
                     on_progress(current, total)
-            return original_download(meta, target_dir, progress, cancel_event)
+            return original_download(meta, target_dir, progress, cancel_event, resume=resume)
 
         with patch.object(FileDownloader, "download_sync", side_effect=download_with_pause):
             first = self.b.share_file(private_path)

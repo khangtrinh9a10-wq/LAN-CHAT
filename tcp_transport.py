@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from config import DEFAULT_TCP_PORT, TCP_BIND_IP
-from protocol import (TYPE_CHAT, TYPE_CHAT_CLOSE, TYPE_FILE_ANNOUNCE, TYPE_GROUP_CHAT,
+from protocol import (TYPE_CHAT, TYPE_CHAT_CLOSE, TYPE_CHAT_HISTORY, TYPE_TYPING, TYPE_READ_RECEIPT, TYPE_FILE_ANNOUNCE, TYPE_GROUP_CHAT,
                       TYPE_GROUP_FILE_ANNOUNCE, TYPE_TCP_PING, TYPE_TCP_PONG, recv_frame, send_frame,
                       validate_tcp_message)
 
@@ -177,6 +177,10 @@ class ChatSession:
     send_lock: threading.Lock = field(default_factory=threading.Lock)
     closed: threading.Event = field(default_factory=threading.Event)
     heartbeat: TCPHeartbeat | None = field(default=None, init=False)
+    history_sync: object | None = field(default=None, init=False)
+    ux_enabled: bool = field(default=False, init=False)
+    read_announced: set[str] = field(default_factory=set, init=False)
+    activity_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
     _close_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
 
     def send(self, message: dict) -> None:
@@ -260,6 +264,12 @@ def receive_loop(session: ChatSession, stop: threading.Event,
             if message["type"] == TYPE_CHAT_CLOSE:
                 if message["peer_id"] != session.peer_id:
                     raise ValueError("CHAT_CLOSE không khớp peer")
+            elif message["type"] in (TYPE_TYPING, TYPE_READ_RECEIPT):
+                if not session.ux_enabled or message["peer_id"] != session.peer_id:
+                    raise ValueError("Thông báo UX không khớp phiên chat riêng")
+            elif message["type"] == TYPE_CHAT_HISTORY:
+                if message["peer_id"] != session.peer_id:
+                    raise ValueError("CHAT_HISTORY không khớp phiên chat riêng")
             elif message["type"] in (TYPE_CHAT, TYPE_FILE_ANNOUNCE):
                 if message["sender_id"] != session.peer_id:
                     raise ValueError("Người gửi không khớp phiên chat riêng")
