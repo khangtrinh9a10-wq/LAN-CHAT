@@ -142,7 +142,8 @@ class FileChatIntegrationTests(unittest.TestCase):
         group_path = self.write_source("group", group)
         self.b.select_peer(self.c.peer_id)
         group_id = self.a.create_group("Đồ án", [self.b.peer_id, self.c.peer_id])
-        wait_until(lambda: self.b.group_manager.get_room(group_id) is not None)
+        wait_until(lambda: all(room and len(room.snapshot()["members"]) == 3
+                               for room in (node.group_manager.get_room(group_id) for node in self.nodes)))
 
         waiting = threading.Barrier(3, timeout=6)
         release = threading.Event()

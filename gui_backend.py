@@ -19,7 +19,7 @@ Conversation = tuple[str, str]
 class Invitation:
     room_id: str
     name: str
-    host_id: str
+    inviter_id: str
     deadline: float
     answer: threading.Event = field(default_factory=threading.Event)
     reason: str | None = "expired"
@@ -32,10 +32,11 @@ class GuiBackend(QObject):
     error = Signal(str)
     stopped = Signal()
 
-    def __init__(self, name: str, port: int, broadcast: str, downloads_dir: str) -> None:
+    def __init__(self, name: str, port: int, broadcast: str, downloads_dir: str, *, profile_dir=None) -> None:
         super().__init__()
         self.chat = ChatApp(name, port, broadcast, downloads_dir=downloads_dir,
-                            auto_download_files=False, invite_decision=self._decide_invite)
+                            auto_download_files=False, invite_decision=self._decide_invite,
+                            profile_dir=profile_dir)
         self._commands = ThreadPoolExecutor(max_workers=1, thread_name_prefix="GUI-command")
         self._reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="GUI-snapshot")
         self._jobs = []
@@ -74,7 +75,10 @@ class GuiBackend(QObject):
             if conversation is not None and conversation[0] == "peer":
                 self.chat.focus_private(conversation[1], include_history=False)
             elif conversation is not None and self.chat.group_manager.get_room(conversation[1]):
-                self.chat.open_group(conversation[1], show_history=False)
+                try:
+                    self.chat.open_group(conversation[1], show_history=False)
+                except ValueError:
+                    self.chat.focus_private(None)
             else:
                 self.chat.focus_private(None)
         self._view = conversation
@@ -129,7 +133,7 @@ class GuiBackend(QObject):
         for record in history[-limit:]:
             record["display"] = chat.chat_manager.history_content(record)
             selected_history.append(record)
-        return {"view": view, "limit": limit, "revision": revision, "peers": peers, "rooms": rooms, "connected": connected,
+        return {"previews": chat.chat_manager.get_previews(), "view": view, "limit": limit, "revision": revision, "peers": peers, "rooms": rooms, "connected": connected,
                 "active": ("group", active_group) if active_group else
                           ("peer", active_peer) if active_peer else None,
                 "unread": chat.chat_manager.get_all_unread_counts(),
@@ -188,11 +192,19 @@ class GuiBackend(QObject):
                 self._reader.shutdown(wait=False, cancel_futures=True)
                 self.stopped.emit()
             return
+        # Mỗi chuyển trạng thái đã quan sát làm snapshot đang đọc mất hiệu lực.
+        structural_events = {"PEER_PRESENCE", "TCP_STATE", "PEER_DISCONNECTED"}
         for _ in range(160):
             try:
                 item = self.chat.ui_queue.get_nowait()
             except queue.Empty:
                 break
+            if item["event"] in structural_events or (
+                item["event"] == "GROUP_EVENT" and item["action"] in
+                ("created", "invited", "joined", "left", "disconnected", "closed")
+            ):
+                self._revision += 1
+                self._next_poll = 0.0
             self.event.emit(item)
         pending_jobs, self._jobs = self._jobs, []
         finished = False
@@ -206,7 +218,8 @@ class GuiBackend(QObject):
             except Exception as exc:
                 if failed is not None:
                     failed()
-                self.error.emit(f"{label} · {exc}")
+                if not getattr(exc, "reported_to_ui", False):
+                    self.error.emit(f"{label} · {exc}")
             else:
                 if done is not None:
                     done(result)

@@ -1,13 +1,15 @@
 """Điểm khởi chạy giao diện LAN Chat bằng PySide6."""
 
 import argparse
+from collections import Counter, deque
 from datetime import datetime
+from time import monotonic, time
 from pathlib import Path
 import sys
 
 from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+from PySide6.QtWidgets import (QStyle, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QMainWindow, QMenu, QPlainTextEdit,
                                QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSplitter,
@@ -17,9 +19,11 @@ from config import BROADCAST_IP, DEFAULT_TCP_PORT
 from file_transfer import format_bytes
 from gui_backend import Conversation, GuiBackend
 from gui_theme import apply_theme
+from peer_profile import profile_path
 
+PRESENCE_LABELS = {"online": "Online", "away": "Away", "offline": "Offline"}
 STATUS_COLORS = {"online": "#6ad4ae", "away": "#f2be72", "offline": "#9ba7c0"}
-AVATAR_COLORS = ("#506bb8", "#7357ad", "#317d7e", "#a36264", "#937342")
+AVATAR_COLORS = ("#236ca4", "#6059ac", "#217c74", "#a4516b", "#94672b")
 PAGE_SIZE = 80
 
 
@@ -53,6 +57,33 @@ def avatar(name, key, size=36):
     widget.setStyleSheet(f"background: {color}; color: white; font-weight: 750; "
                          f"border-radius: {size // 2}px;")
     return widget
+
+
+def message_time(value):
+    try:
+        return datetime.fromtimestamp(value)
+    except (OSError, ValueError, OverflowError, TypeError):
+        return None
+
+
+def record_key(record):
+    return (record.get("sender_id"), record.get("msg_id") or record.get("transfer_id"))
+
+
+def transport_text(outcome, *, group=False):
+    targets = outcome["targets"]
+    results = outcome["results"]
+    sent = sum(peer in results and results[peer] is None for peer in targets)
+    failed = sum(peer in results and results[peer] is not None for peer in targets)
+    pending = len(targets) - sent - failed
+    if group and len(targets) > 1:
+        details = [f"Đã gửi TCP {sent}/{len(targets)}"]
+        if pending:
+            details.append(f"Chờ {pending}")
+        if failed:
+            details.append(f"Lỗi {failed}")
+        return " · ".join(details)
+    return "Gửi thất bại" if failed else "Đang chờ gửi" if pending else "Đã gửi TCP"
 
 
 class Composer(QPlainTextEdit):
@@ -188,7 +219,20 @@ class MainWindow(QMainWindow):
         self.invite_rows = {}
         self.transfers = {}
         self.notices = []
+        self.previews = {}
+        self._system_messages = {}
+        self._send_states = {}
+        self._tx_labels = {}
+        self._file_cards = {}
+        self._metadata_states = {}
+        self._connection_state = {}
+        self._scroll_positions = {}
+        self._history_limits = {}
+        self._notice_times = {}
+        self._pending_toasts = deque(maxlen=4)
+        self._notice_unseen = 0
         self._rendered = []
+        self._row_widgets = []
         self._list_signature = None
         self._limit = PAGE_SIZE
         self._view_changed = True
@@ -198,7 +242,7 @@ class MainWindow(QMainWindow):
         self._can_close = False
         self.setWindowTitle("LAN Chat · Desktop")
         self.resize(1150, 750)
-        self.setMinimumSize(760, 500)
+        self.setMinimumSize(680, 500)
         self._build_ui()
         backend.event.connect(self._on_event)
         backend.snapshot.connect(self._update_state)
@@ -219,9 +263,19 @@ class MainWindow(QMainWindow):
         splitter.addWidget(self._build_chat())
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
-        splitter.setSizes([275, 760])
+        splitter.setSizes([308, 760])
         edge.addWidget(splitter, 1)
         self.setCentralWidget(center)
+        self.toast = frame("toast")
+        self.toast.setParent(center)
+        self.toast.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        toast_layout = QVBoxLayout(self.toast)
+        toast_layout.setContentsMargins(15, 11, 15, 11)
+        self.toast_text = label("", wrap=True)
+        toast_layout.addWidget(self.toast_text)
+        self.toast.hide()
+        self.toast_timer = QTimer(self, singleShot=True, interval=3200)
+        self.toast_timer.timeout.connect(self._advance_toast)
 
         self.invite_drawer = Drawer(self, "Lời mời nhóm", "Lời mời đến và phản hồi từ các peer.",
                                    "Chưa có lời mời.")
@@ -241,18 +295,22 @@ class MainWindow(QMainWindow):
 
     def _build_rail(self):
         rail = frame("rail")
-        rail.setFixedWidth(70)
+        rail.setFixedWidth(102)
         layout = QVBoxLayout(rail)
         layout.setContentsMargins(8, 16, 8, 13)
         layout.setSpacing(10)
-        mark = label("◈", "mark")
+        mark = label("LC", "mark")
         mark.setFixedSize(44, 44)
         mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(mark, alignment=Qt.AlignmentFlag.AlignHCenter)
         layout.addSpacing(13)
         self.invite_button = button("Lời mời", lambda: self.invite_drawer.show(), "railAction")
         self.transfer_button = button("Tệp", lambda: self.transfer_drawer.show(), "railAction")
-        self.notice_button = button("Thông báo", lambda: self.notice_drawer.show(), "railAction")
+        self.notice_button = button("Thông báo", self._open_notifications, "railAction")
+        for widget, icon in ((self.invite_button, QStyle.StandardPixmap.SP_FileDialogNewFolder),
+                             (self.transfer_button, QStyle.StandardPixmap.SP_DirIcon),
+                             (self.notice_button, QStyle.StandardPixmap.SP_MessageBoxInformation)):
+            widget.setIcon(self.style().standardIcon(icon))
         for widget in (self.invite_button, self.transfer_button, self.notice_button):
             widget.setMinimumHeight(35)
             layout.addWidget(widget)
@@ -261,31 +319,29 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.back_button)
         layout.addStretch(1)
         layout.addWidget(self.help_button)
-        link = label("P2P", "eyebrow")
-        link.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(link)
         return rail
 
     def _build_sidebar(self):
         sidebar = frame("sidebar")
-        sidebar.setMinimumWidth(219)
+        sidebar.setMinimumWidth(236)
         layout = QVBoxLayout(sidebar)
         layout.setContentsMargins(13, 17, 13, 13)
         layout.setSpacing(9)
-        layout.addWidget(label("LAN CHAT", "brand"))
-        self.lan_label = label("●  ĐANG KHỞI ĐỘNG", "status")
+        layout.addWidget(label("LAN Chat", "brand"))
+        self.lan_label = label("●  Đang khởi động mạng LAN", "status")
         layout.addWidget(self.lan_label)
         self.search = QLineEdit(placeholderText="Tìm peer hoặc phòng…")
+        self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self._update_sidebar)
         layout.addWidget(self.search)
-        self.peer_count = label("PEER TRONG MẠNG", "eyebrow")
+        self.peer_count = label("CHAT RIÊNG", "eyebrow")
         layout.addWidget(self.peer_count)
         self.peer_list = QListWidget()
         self.peer_list.itemActivated.connect(self._activate_item)
         self.peer_list.itemClicked.connect(self._activate_item)
         layout.addWidget(self.peer_list, 3)
         groups = QHBoxLayout()
-        groups.addWidget(label("PHÒNG NHÓM", "eyebrow"), 1)
+        groups.addWidget(label("CHAT NHÓM", "eyebrow"), 1)
         self.create_button = button("+ Nhóm", self._create_group)
         groups.addWidget(self.create_button)
         layout.addLayout(groups)
@@ -332,14 +388,18 @@ class MainWindow(QMainWindow):
         self.members_button = button("Thành viên", self._show_members)
         self.add_button = button("Mời thêm", self._invite_more)
         self.close_chat_button = button("Rời", self._close_conversation)
+        self.reconnect_button = button("Kết nối lại", lambda: self._activate(self.selected), "accent")
+        self.reconnect_button.setToolTip("Mở kết nối TCP mới bằng địa chỉ LAN hiện tại")
         self.group_menu_button = QPushButton("Nhóm")
         self.group_menu_button.setToolTip("Tùy chọn phòng nhóm")
         menu = QMenu(self.group_menu_button)
         menu.addAction("Thành viên", self._show_members)
         self.invite_action = menu.addAction("Mời thêm", self._invite_more)
         self.leave_group_action = menu.addAction("Rời nhóm", self._close_conversation)
+        self.end_group_action = menu.addAction("Đóng phòng nhóm", self._end_group)
         self.group_menu_button.setMenu(menu)
-        for control in (self.members_button, self.add_button, self.close_chat_button, self.group_menu_button):
+        for control in (self.members_button, self.add_button, self.reconnect_button,
+                        self.close_chat_button, self.group_menu_button):
             top.addWidget(control)
         layout.addWidget(header)
 
@@ -357,7 +417,7 @@ class MainWindow(QMainWindow):
         welcome_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         welcome_layout.setContentsMargins(30, 22, 30, 22)
         welcome_layout.setSpacing(10)
-        marker = label("◈", "mark")
+        marker = label("LC", "mark")
         marker.setFixedSize(60, 60)
         marker.setAlignment(Qt.AlignmentFlag.AlignCenter)
         welcome_layout.addWidget(marker, alignment=Qt.AlignmentFlag.AlignHCenter)
@@ -389,7 +449,8 @@ class MainWindow(QMainWindow):
         self.composer_panel = frame("composerPanel")
         compose = QHBoxLayout(self.composer_panel)
         compose.setContentsMargins(8, 4, 8, 4)
-        self.pick_button = button("+ Tệp", self._choose_file)
+        self.pick_button = button("Đính kèm", self._choose_file)
+        self.pick_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_FileIcon))
         compose.addWidget(self.pick_button, alignment=Qt.AlignmentFlag.AlignBottom)
         self.composer = Composer()
         self.composer.setObjectName("composer")
@@ -421,8 +482,10 @@ class MainWindow(QMainWindow):
         if convo != self.selected:
             if self.selected is not None:
                 self.drafts[self.selected] = self.composer.toPlainText()
+                self._scroll_positions[self.selected] = self._scroll_anchor()
+                self._history_limits[self.selected] = self._limit
             self.selected = convo
-            self._limit = PAGE_SIZE
+            self._limit = self._history_limits.get(convo, PAGE_SIZE)
             self._view_changed = True
             self._clear_messages()
             self.composer.setPlainText(self.drafts.get(convo, ""))
@@ -442,6 +505,12 @@ class MainWindow(QMainWindow):
         for peer_id in self.connected:
             self.peers.setdefault(peer_id, {"peer_id": peer_id, "name": peer_id[:8], "status": "offline"})
         self.rooms = {room["group_id"]: room for room in state["rooms"]}
+        for peer_id, preview in state.get("previews", {}).items():
+            if preview.get("kind") != "system":
+                self.previews[("peer", peer_id)] = preview
+        for room in state["rooms"]:
+            if room.get("preview"):
+                self.previews[("group", room["group_id"])] = room["preview"]
         self.unread = state["unread"]
         self.active = state["active"]
         self._update_sidebar()
@@ -457,30 +526,48 @@ class MainWindow(QMainWindow):
 
     def _update_sidebar(self, *_):
         query = self.search.text().strip().casefold()
-        peers = []
-        for peer_id, peer in sorted(self.peers.items(),
-                                    key=lambda item: (item[0] not in self.online, item[1]["name"].casefold(),
-                                                      item[0])):
-            name = peer["name"]
-            if query and query not in name.casefold() and query not in peer.get("ip", ""):
+        peers, rooms = [], []
+        names = Counter(peer["name"].casefold() for peer in self.peers.values())
+        for peer_id, peer in self.peers.items():
+            if query and not any(query in value.casefold() for value in
+                                 (peer_id, peer["name"], peer.get("ip", ""))):
                 continue
             status = peer["status"] if peer_id in self.online else "offline"
-            description = status.capitalize() + ("  ·  TCP" if peer_id in self.connected else "")
-            peers.append((("peer", peer_id), name, description, status, self.unread.get(peer_id, 0)))
-        rooms = [(("group", item_id), room["name"], f"{len(room['members'])} thành viên", "",
-                  room["unread"])
-                 for item_id, room in sorted(self.rooms.items(), key=lambda item: item[1]["name"].casefold())
-                 if not query or query in room["name"].casefold()]
-        rooms.extend((("group", item_id), name, "Lịch sử · chưa tham gia", "", 0)
-                     for item_id, name in self.archived_rooms.items()
-                     if item_id not in self.rooms and (not query or query in name.casefold()))
+            description = PRESENCE_LABELS[status] + (" · TCP" if peer_id in self.connected else "")
+            display_name = peer["name"]
+            if names[display_name.casefold()] > 1:
+                display_name = f"{display_name} · {peer_id[:6]}"
+            peers.append(self._sidebar_entry(("peer", peer_id), display_name, description,
+                                             status, self.unread.get(peer_id, 0)))
+        for group_id in self.rooms.keys() | self.archived_rooms.keys():
+            room = self.rooms.get(group_id)
+            name = room["name"] if room else self.archived_rooms[group_id]
+            if query and query not in name.casefold() and query not in group_id.casefold():
+                continue
+            description = f"{len(room['members'])} kết nối" if room else "Lịch sử"
+            rooms.append(self._sidebar_entry(("group", group_id), name, description,
+                                             "", room["unread"] if room else 0))
+        def order(entry):
+            convo, name, _, status, _, _, stamp = entry
+            return -stamp, status == "offline", name.casefold(), convo[1]
+
+        peers.sort(key=order)
+        rooms.sort(key=order)
         signature = peers, rooms, self.selected
         if signature == self._list_signature:
             return
         self._list_signature = signature
-        self.peer_count.setText(f"PEER TRONG MẠNG   {len(self.online)}")
+        self.peer_count.setText(f"CHAT RIÊNG · {len(self.online)} hiện diện")
         self._fill_list(self.peer_list, peers, "Chưa có peer", query)
         self._fill_list(self.group_list, rooms, "Chưa có phòng nhóm", query)
+
+    def _sidebar_entry(self, convo, name, description, status, unread):
+        record = self.previews.get(convo, {})
+        draft = self.drafts.get(convo, "").strip()
+        preview = f"Nháp: {draft}" if draft else record.get("content", "")
+        if not draft and preview and record.get("sender_id") == self.chat.peer_id:
+            preview = f"Bạn: {preview}"
+        return convo, name, description, status, unread, " ".join(preview.split()), record.get("timestamp", 0)
 
     def _fill_list(self, widget, items, empty, query):
         saved_scroll = widget.verticalScrollBar().value()
@@ -489,33 +576,41 @@ class MainWindow(QMainWindow):
             row = QListWidgetItem("Không có kết quả" if query else empty)
             row.setFlags(Qt.ItemFlag.NoItemFlags)
             widget.addItem(row)
-        for convo, name, description, status, unread in items:
+        for convo, name, description, status, unread, preview, stamp in items:
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, convo)
-            item.setSizeHint(QSize(0, 53))
-            details = self.peers.get(convo[1], {}) if convo[0] == "peer" else {}
-            endpoint = (f"\n{details['ip']}:{details['tcp_port']}" if "ip" in details else "")
-            item.setToolTip(f"{name}\nID: {convo[1]}{endpoint}")
+            item.setSizeHint(QSize(0, 70))
+            peer = self.peers.get(convo[1], {}) if convo[0] == "peer" else {}
+            endpoint = f" · {peer['ip']}:{peer['tcp_port']}" if convo[1] in self.online and "ip" in peer else ""
+            item.setToolTip(f"{name}\n{description}{endpoint}\nID: {convo[1]}\n{preview}")
             widget.addItem(item)
             row = QWidget()
             row.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             line = QHBoxLayout(row)
-            line.setContentsMargins(5, 2, 6, 2)
-            line.setSpacing(8)
-            line.addWidget(avatar("#" if convo[0] == "group" else name, convo[1], 32))
+            line.setContentsMargins(6, 4, 8, 4)
+            line.setSpacing(10)
+            line.addWidget(avatar("#" if convo[0] == "group" else name, convo[1], 39))
             words = QVBoxLayout()
             words.setSpacing(1)
-            primary = label(name, "peerName")
-            primary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-            words.addWidget(primary)
-            secondary = label(("●  " if status else "") + description, "muted")
-            secondary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-            if status:
-                secondary.setStyleSheet(f"color: {STATUS_COLORS[status]};")
-            words.addWidget(secondary)
+            for value, style in ((name, "peerName"), (preview or "Chưa có tin nhắn", "preview"),
+                                 (("●  " if status else "") + description, "rowStatus")):
+                part = label(value[:160], style)
+                part.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+                if style == "rowStatus" and status:
+                    part.setStyleSheet(f"color: {STATUS_COLORS[status]};")
+                words.addWidget(part)
             line.addLayout(words, 1)
+            tail = QVBoxLayout()
+            tail.setSpacing(4)
+            when = message_time(stamp) if stamp else None
+            if when:
+                tail.addWidget(label(when.strftime("%H:%M" if when.date() == datetime.now().date()
+                                                    else "%d/%m"), "rowStatus"),
+                               alignment=Qt.AlignmentFlag.AlignRight)
             if unread:
-                line.addWidget(label(str(unread), "badge"))
+                tail.addWidget(label(str(unread), "badge"), alignment=Qt.AlignmentFlag.AlignRight)
+            if when or unread:
+                line.addLayout(tail)
             widget.setItemWidget(item, row)
             if convo == self.selected:
                 widget.setCurrentItem(item)
@@ -535,20 +630,24 @@ class MainWindow(QMainWindow):
         selected = self.selected
         room = self.rooms.get(selected[1]) if selected and selected[0] == "group" else None
         compact = self.width() < 970
-        is_host = bool(room and room["host_id"] == self.chat.peer_id)
+        is_creator = bool(room and room["creator_id"] == self.chat.peer_id)
         self.members_button.setVisible(room is not None and not compact)
-        self.add_button.setVisible(is_host and not compact)
+        self.add_button.setVisible(room is not None and not compact)
         self.add_button.setEnabled(permitted)
         self.close_chat_button.setVisible(bool(selected and ((room and not compact)
                                               or (selected[0] == "peer" and selected[1] in self.connected))))
         self.close_chat_button.setEnabled(permitted)
-        self.close_chat_button.setText("Đóng nhóm" if is_host else "Rời" if room else "Ngắt TCP")
-        self.group_menu_button.setVisible(bool(room and compact))
+        self.close_chat_button.setText("Rời nhóm" if room else "Ngắt TCP")
+        disconnected = bool(selected and selected[0] == "peer" and selected[1] not in self.connected)
+        self.reconnect_button.setVisible(disconnected)
+        self.reconnect_button.setEnabled(permitted and disconnected and selected[1] in self.online)
+        self.group_menu_button.setVisible(bool(room and (compact or is_creator)))
         self.group_menu_button.setEnabled(permitted)
-        self.invite_action.setVisible(is_host)
-        self.leave_group_action.setText("Đóng nhóm" if is_host else "Rời nhóm")
+        self.invite_action.setVisible(compact)
+        self.leave_group_action.setVisible(compact)
+        self.end_group_action.setVisible(is_creator)
         sendable = bool(selected and selected == self.active
-                        and (room if selected[0] == "group" else selected[1] in self.connected))
+                        and ((room and len(room["members"]) > 1) if selected[0] == "group" else selected[1] in self.connected))
         self.send_button.setEnabled(permitted and sendable and bool(self.composer.toPlainText().strip()))
         self.pick_button.setEnabled(permitted and sendable)
         self.composer.setReadOnly(selected is None or self._closing)
@@ -564,8 +663,10 @@ class MainWindow(QMainWindow):
             item_id = selected[1]
             title = self._name(item_id)
             status = self.peers.get(item_id, {}).get("status", "online") if item_id in self.online else "offline"
-            subtitle = status.capitalize() + ("  ·  TCP đã kết nối" if item_id in self.connected
-                                             else "  ·  TCP chưa kết nối")
+            tcp = ("TCP đã kết nối" if item_id in self.connected else
+                   "Đang kết nối TCP…" if self._connection_state.get(item_id) == "connecting" else
+                   "TCP chưa kết nối")
+            subtitle = f"{PRESENCE_LABELS[status]}  ·  {tcp}"
             initial = title[:1].upper()
         self.title.setText(title)
         self.title.setToolTip(title)
@@ -574,7 +675,7 @@ class MainWindow(QMainWindow):
         if self._busy:
             self.hint.setText("Đang xử lý thao tác mạng…")
         elif selected is not None and not sendable:
-            self.hint.setText("Gõ nháp được. Chọn lại peer khi kết nối sẵn sàng để gửi.")
+            self.hint.setText("Bạn có thể gõ nháp trong lúc chờ kết nối.")
         else:
             self.hint.setText("Enter để gửi  ·  Shift+Enter để xuống dòng")
 
@@ -620,6 +721,11 @@ class MainWindow(QMainWindow):
         self.backend.submit("Rời hội thoại", self.chat.leave_group if kind == "group" else self.chat.leave,
                             item_id, done=lambda _: self._sync_view())
 
+    def _end_group(self):
+        if self.selected and self.selected[0] == "group":
+            self.backend.submit("Đóng phòng nhóm", self.chat.group_manager.close_group,
+                                self.selected[1], done=lambda _: self._sync_view())
+
     def _sync_view(self):
         """Đồng bộ phòng vẫn hiển thị sau khi đóng socket hoặc đóng nhóm."""
         convo = self.selected
@@ -651,7 +757,7 @@ class MainWindow(QMainWindow):
             ("/group create, list, open", "Nhấn + Nhóm; danh sách phòng ở sidebar; chọn phòng để mở."),
             ("/group history, members", "Lịch sử trong phòng và nút Thành viên (menu Nhóm ở cửa sổ nhỏ)."),
             ("Lời mời nhóm", "Tự động nhận như CLI; tắt tùy chọn trong mục Lời mời để tự chấp nhận/từ chối."),
-            ("/group leave", "Nhấn Rời nhóm; host nhấn Đóng nhóm."),
+            ("/group leave", "Nhấn Rời nhóm để rời riêng. Người tạo có thể đóng phòng trong menu Nhóm."),
             ("/help, /quit", "Trợ giúp; đóng cửa sổ để thoát và dọn tài nguyên."),
         ]
         for command, description in actions:
@@ -686,8 +792,11 @@ class MainWindow(QMainWindow):
         if room:
             dialog = Drawer(self, "Thành viên", room["name"], "")
             dialog.empty.hide()
-            for peer_id in room["members"]:
-                text = self._name(peer_id) + ("  ·  Host" if peer_id == room["host_id"] else "")
+            offline = set(room.get("offline_members", []))
+            for peer_id in sorted(set(room["members"]) | offline, key=self._name):
+                text = self._name(peer_id) + ("  ·  Người tạo" if peer_id == room["creator_id"] else "")
+                if peer_id in offline:
+                    text += "  ·  Mất kết nối"
                 dialog.rows.addWidget(label(text, "peerName", wrap=True))
             dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
             dialog.findChild(QPushButton).clicked.connect(dialog.close)
@@ -703,136 +812,280 @@ class MainWindow(QMainWindow):
             widget.hide()
             widget.deleteLater()
         self._rendered = []
+        self._row_widgets = []
+        self._tx_labels.clear()
+        self._file_cards.clear()
         self.history_button.hide()
 
+    def _scroll_anchor(self):
+        bar = self.timeline.verticalScrollBar()
+        if bar.maximum() - bar.value() < 30:
+            return None
+        for key, row in self._row_widgets:
+            if row.y() + row.height() > bar.value():
+                return key, bar.value() - row.y(), bar.value()
+        return None
+
     def _render_history(self, records, total):
-        self.history_button.setVisible(total > len(records))
+        extra = self._system_messages.get(self.selected, ())
+        if extra:
+            # Hiển thị thông báo trong phạm vi trang lịch sử đang mở.
+            first = records[0].get("timestamp", 0) if total > len(records) and records else 0
+            records = sorted([*records, *(item for item in extra if item["timestamp"] >= first)],
+                             key=lambda item: item.get("timestamp", 0))
+        more = total > self._limit
+        self.history_button.setVisible(more)
         if records == self._rendered and not self._view_changed:
             return
-        bar = self.timeline.verticalScrollBar()
-        last, maximum = bar.value(), bar.maximum()
-        was_at_end = maximum - last < 26
-        prepend = not self._view_changed and self._rendered and len(records) > len(self._rendered)
-        prepend = bool(prepend and records[-len(self._rendered):] == self._rendered
-                       and records[:len(self._rendered)] != self._rendered)
-        scroll_to_end = self._view_changed or (was_at_end and not prepend)
+        anchor = (self._scroll_positions.pop(self.selected, None) if self._view_changed
+                  else self._scroll_anchor())
         if records[:len(self._rendered)] != self._rendered:
             self._clear_messages()
-            self.history_button.setVisible(total > len(records))
+            self.history_button.setVisible(more)
+        previous = message_time(self._rendered[-1].get("timestamp")) if self._rendered else None
         for message in records[len(self._rendered):]:
-            self.messages.addWidget(self._message_row(message))
+            when = message_time(message.get("timestamp"))
+            if when and (previous is None or previous.date() != when.date()):
+                date = "Hôm nay" if when.date() == datetime.now().date() else when.strftime("%d/%m/%Y")
+                separator = label(date, "daySeparator")
+                self.messages.addWidget(separator, alignment=Qt.AlignmentFlag.AlignHCenter)
+            previous = when or previous
+            row = self._message_row(message)
+            self.messages.addWidget(row)
+            self._row_widgets.append((record_key(message), row))
         self._rendered = records
         self._view_changed = False
         selected = self.selected
 
-        def scroll():
+        def restore_scroll():
             if selected != self.selected:
                 return
-            bar.setValue(bar.maximum() if scroll_to_end else
-                         last + (bar.maximum() - maximum if prepend else 0))
+            self.messages.activate()
+            bar = self.timeline.verticalScrollBar()
+            if anchor is None:
+                bar.setValue(bar.maximum())
+            else:
+                key, offset, old_value = anchor
+                bar.setValue(next((row.y() + offset for identity, row in self._row_widgets
+                                   if identity == key), old_value))
 
-        QTimer.singleShot(0, scroll)
+        QTimer.singleShot(0, restore_scroll)
 
     def _message_row(self, message):
         row = QWidget()
         line = QHBoxLayout(row)
         line.setContentsMargins(0, 0, 0, 0)
         if message.get("kind") == "system":
-            system = label(message["display"], "muted", wrap=True)
-            system.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            line.addWidget(system, 1)
+            notice = label(message["display"], "systemLine", wrap=True)
+            notice.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            notice.setMaximumWidth(540)
+            line.addStretch()
+            line.addWidget(notice, 4)
+            line.addStretch()
             return row
         mine = message["sender_id"] == self.chat.peer_id or message.get("is_me", False)
-        if mine:
-            line.addStretch(1)
+        line.setAlignment(Qt.AlignmentFlag.AlignRight if mine else Qt.AlignmentFlag.AlignLeft)
         bubble = frame("bubbleOut" if mine else "bubbleIn")
-        bubble.setMaximumWidth(555)
+        bubble.setMaximumWidth(500)
         box = QVBoxLayout(bubble)
-        box.setContentsMargins(13, 8, 13, 7)
-        box.setSpacing(4)
-        sender = "Bạn" if mine else message.get("sender_name") or self._name(message["sender_id"])
-        box.addWidget(label(sender, "sender", wrap=True))
-        box.addWidget(label(message["display"], "content", wrap=True))
-        if message.get("transfer_id"):
-            box.addWidget(button("Xem truyền tệp", lambda: self.transfer_drawer.show()),
-                          alignment=Qt.AlignmentFlag.AlignLeft)
-        if message.get("timestamp"):
-            try:
-                when = datetime.fromtimestamp(message["timestamp"]).strftime("%H:%M")
-            except (ValueError, OverflowError, OSError, TypeError):
-                when = ""
-            box.addWidget(label(when, "muted"), alignment=Qt.AlignmentFlag.AlignRight)
+        box.setContentsMargins(13, 9, 13, 8)
+        box.setSpacing(5)
+        if not mine and self.selected[0] == "group":
+            sender = message.get("sender_name") or self._name(message["sender_id"])
+            box.addWidget(label(sender, "sender", wrap=True))
+        transfer_id = message.get("transfer_id")
+        if transfer_id:
+            key = message["sender_id"], transfer_id, ""
+            metadata = self.transfers.get(key, {}).get("metadata")
+            if metadata:
+                card = TransferCard(metadata["file_name"], metadata["file_size"],
+                                    lambda: self._inline_file_action(key))
+                self._file_cards[key] = card
+                self._refresh_inline_file(key)
+                box.addWidget(card)
+            else:
+                box.addWidget(label(message["display"], "content", wrap=True))
+        else:
+            content = label(message["display"], "content", wrap=True)
+            content.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            box.addWidget(content)
+        stamp = message_time(message.get("timestamp"))
+        when = stamp.strftime("%H:%M") if stamp else ""
+        meta = label(when, "messageMeta")
+        box.addWidget(meta, alignment=Qt.AlignmentFlag.AlignRight)
+        if mine and not transfer_id and message.get("msg_id"):
+            key = self.selected, message["msg_id"]
+            self._tx_labels[key] = meta, when
+            self._refresh_tx_label(key)
         line.addWidget(bubble)
-        if not mine:
-            line.addStretch(1)
         return row
+
+    def _refresh_tx_label(self, key):
+        if key not in self._tx_labels:
+            return
+        widget, when = self._tx_labels[key]
+        outcome = self._send_states.get(key)
+        if not outcome:
+            return
+        status = transport_text(outcome, group=key[0][0] == "group")
+        widget.setText(" · ".join(part for part in (when, status) if part))
+        errors = [f"{self._name(peer)} · {reason}" for peer, reason in outcome["results"].items()
+                  if reason is not None]
+        widget.setToolTip(chr(10).join(errors) if errors else
+                          "Đã gửi TCP khi socket ghi xong. Ứng dụng chưa xác nhận phía nhận đã đọc.")
+
+    def _track_outcomes(self, store, key, event):
+        if "targets" in event:
+            store[key] = {"targets": event["targets"], "results": {}}
+        elif key in store:
+            store[key]["results"][event["peer_id"]] = event["reason"]
+
+    def _system_message(self, convo, text):
+        records = self._system_messages.setdefault(convo, deque(maxlen=120))
+        stamp = time()
+        records.append({"kind": "system", "content": text, "display": text,
+                        "sender_id": "system", "msg_id": f"notice-{stamp}-{len(records)}",
+                        "timestamp": stamp})
 
     def _on_event(self, event):
         kind = event["event"]
         if kind == "READY":
             self._ready = True
-            self.lan_label.setText("●  ĐÃ MỞ MẠNG LAN")
+            self.lan_label.setText("●  Mạng LAN đang hoạt động")
             self.lan_label.setToolTip(f"UDP broadcast · {event['broadcast']}")
-            self.lan_label.setStyleSheet("color: #6ad4ae;")
+            self.lan_label.setStyleSheet("color: #5ed4a9;")
             self._update_actions()
         elif kind == "PEER_PRESENCE":
             peer = event["peer"]
             peer_id = peer["peer_id"]
+            known = peer_id in self.peers
+            previous = self.peers.get(peer_id, {}).get("status")
+            status = peer["status"]
             self.peers[peer_id] = peer
-            if peer["status"] == "offline":
+            if status == "offline":
                 self.online.discard(peer_id)
             else:
                 self.online.add(peer_id)
+            if previous != status:
+                text = (f"{peer['name']} đã Offline" if status == "offline" else
+                        f"{peer['name']} đang Away" if status == "away" else
+                        f"{peer['name']} đã Online trở lại" if known else f"{peer['name']} vừa Online")
+                self._show_notice(text, key=("presence", peer_id, status))
             self._update_sidebar()
             self._update_actions()
+        elif kind == "TCP_STATE":
+            self._handle_tcp_event(event)
+        elif kind == "PEER_DISCONNECTED":
+            peer_id = event["peer_id"]
+            self._connection_state[peer_id] = "closed"
+            self._show_notice(f"{self._name(peer_id)} · {event['reason']}", banner=True)
+            self._update_actions()
+        elif kind == "NEW_MESSAGE":
+            record = event["message"]
+            peer_id = event["conversation_id"]
+            if peer_id not in self.peers:
+                self.peers[peer_id] = {"peer_id": peer_id, "name": record.get("sender_name") or peer_id[:8],
+                                       "status": "offline"}
+            self._new_message(("peer", peer_id), record)
+        elif kind == "MESSAGE_TX":
+            key = tuple(event["conversation"]), event["msg_id"]
+            self._track_outcomes(self._send_states, key, event)
+            self._refresh_tx_label(key)
+            if event.get("reason") and key in self._send_states:
+                text = transport_text(self._send_states[key], group=key[0][0] == "group")
+                self._show_notice(f"{text} · {self._name(event['peer_id'])} · {event['reason']}",
+                                  error=True, key=("tx", key))
+        elif kind == "FILE_METADATA_TX":
+            metadata = event["metadata"]
+            key = metadata["sender_id"], metadata["transfer_id"], ""
+            self._track_outcomes(self._metadata_states, key, event)
+            self._refresh_inline_file(key)
         elif kind == "INVITE_REQUEST":
             self._add_invite(event["id"], event["invitation"])
         elif kind == "INVITE_RESOLVED":
             self._remove_invite(event["id"])
-            if event["reason"] == "expired":
-                self._show_notice("Một lời mời nhóm đã hết hạn.")
+            reason = event["reason"]
+            text = {None: "Đã chấp nhận lời mời nhóm", "declined": "Đã từ chối lời mời nhóm",
+                    "expired": "Lời mời nhóm đã hết hạn"}.get(reason)
+            if text:
+                self._show_notice(text, toast=reason is not None)
         elif kind == "GROUP_EVENT":
-            action = event["action"]
-            name = event["name"]
-            detail = event.get("detail") or {}
-            if action == "invited":
-                if self.selected == ("group", event["group_id"]):
-                    self._sync_view()
-                self._show_notice(f"Bạn đã tham gia nhóm {name}.")
-            elif action in ("invite_accepted", "joined"):
-                self._show_notice(f"{self._name(detail['peer_id'])} đã tham gia nhóm {name}.")
-            elif action == "left":
-                self._show_notice(f"{self._name(detail['peer_id'])} đã rời nhóm {name}.")
-            elif action == "invite_failed":
-                self._show_error(f"Lời mời vào {name} · {self._name(detail['peer_id'])} · {detail['reason']}")
-            elif action == "closed":
-                self.archived_rooms[event["group_id"]] = name
-                self._update_sidebar()
-                if self.selected == ("group", event["group_id"]):
-                    self._sync_view()
-                    self._show_notice(f"Bạn đã rời nhóm {name}." if detail.get("left")
-                                      else f"Phòng {name} đã đóng.")
-            elif action == "error":
-                self._show_error(f"Nhóm {name} · {detail['reason']}")
+            self._handle_group_event(event)
         elif kind.startswith("FILE_") and "metadata" in event:
             self._update_transfer(event)
-            if kind == "FILE_ERROR":
-                self._show_error(event["text"])
-        elif kind in ("FILE_ERROR", "FILE_UPLOAD_ERROR"):
-            self._show_error(event["text"])
-        elif kind == "PEER_DISCONNECTED":
-            self._show_notice(f"{self._name(event['peer_id'])} · {event['reason']}")
-        elif kind == "OUTPUT" and event["text"].startswith(
-            ("[TCP] Gửi thất bại", "[TCP] Lỗi nhận tin", "[TCP] Không mở được chat")
-        ):
-            self._show_error(event["text"])
+        elif kind in ("FILE_ERROR", "FILE_UPLOAD_ERROR", "NETWORK_ERROR"):
+            text = event.get("text") or event["reason"]
+            if event.get("conversation"):
+                self._system_message(tuple(event["conversation"]), text)
+            self._show_error(text)
+
+    def _new_message(self, convo, record):
+        if convo != self.selected and record.get("sender_id") != self.chat.peer_id:
+            sender = record.get("sender_name") or self._name(record["sender_id"])
+            self._show_notice(f"{sender} · {record['content'][:110]}", key=("message", convo))
+
+    def _handle_tcp_event(self, event):
+        peer_id, action = event["peer_id"], event["action"]
+        self._connection_state[peer_id] = action
+        self.peers.setdefault(peer_id, {"peer_id": peer_id, "name": peer_id[:8], "status": "offline"})
+        text = {"connecting": "Đang thiết lập kết nối TCP", "incoming": "Có kết nối chat đến",
+                "connected": "Đã kết nối TCP", "closed": "Đã ngắt kết nối TCP",
+                "rejected": "Peer từ chối kết nối", "failed": "Kết nối TCP thất bại"}[action]
+        reason = event["reason"]
+        error = action in ("rejected", "failed")
+        if error and reason:
+            text += f" · {reason}"
+        if action != "connecting":
+            self._system_message(("peer", peer_id), text)
+        self._show_notice(f"{self._name(peer_id)} · {text}", error=error,
+                          toast=action != "connecting", banner=action == "closed")
+        self._update_actions()
+
+    def _handle_group_event(self, event):
+        action, name = event["action"], event["name"]
+        convo = ("group", event["group_id"])
+        detail = event.get("detail") or {}
+        if action in ("message", "sent"):
+            self._new_message(convo, detail)
+            return
+        error = action in ("error", "invite_failed")
+        text = ""
+        if action == "invited":
+            self.archived_rooms.pop(convo[1], None)
+            if self.selected == convo:
+                self._sync_view()
+            text = f"Bạn đã tham gia nhóm {name}."
+        elif action in ("invite_accepted", "joined"):
+            text = f"{self._name(detail['peer_id'])} đã tham gia nhóm {name}."
+        elif action == "left":
+            text = f"{self._name(detail['peer_id'])} đã rời nhóm {name}."
+        elif action == "disconnected":
+            text = f"Mất kết nối với {self._name(detail['peer_id'])} trong nhóm {name}."
+        elif action == "invite_failed":
+            text = f"Lời mời vào {name} · {self._name(detail['peer_id'])} · {detail['reason']}"
+        elif action == "closed":
+            self.archived_rooms[convo[1]] = name
+            if self.selected == convo:
+                self._sync_view()
+            text = f"Bạn đã rời nhóm {name}." if detail.get("left") else f"Phòng {name} đã đóng."
+        elif action == "error":
+            text = f"Nhóm {name} · {detail['reason']}"
+        elif action == "history_synced":
+            # Snapshot cập nhật timeline. Đồng bộ nhiều link có thể báo lặp.
+            self._show_notice(f"Đã đồng bộ lịch sử nhóm {name}.", toast=False,
+                              key=("history", convo), interval=90)
+        if text:
+            self._system_message(convo, text)
+            self._show_notice(text, error=error, banner=action in ("left", "closed"),
+                              key=("group", convo, action, detail.get("peer_id")))
+        self._update_sidebar()
 
     def _add_invite(self, request_id, invitation):
         self.invites[request_id] = invitation
         self.invite_drawer.empty.hide()
         row = frame("transferRow")
         line = QHBoxLayout(row)
-        line.addWidget(label(f"{invitation.name}\nTừ {self._name(invitation.host_id)}",
+        line.addWidget(label(f"{invitation.name}\nTừ {self._name(invitation.inviter_id)}",
                              "peerName", wrap=True), 1)
         line.addWidget(button("Từ chối", lambda: self._answer_invite(request_id, False)))
         line.addWidget(button("Tham gia", lambda: self._answer_invite(request_id, True), "accent"))
@@ -875,24 +1128,78 @@ class MainWindow(QMainWindow):
         current = event.get("current", 0)
         percent = min(100, 100 * current // total) if total else 100
         if kind == "FILE_OFFER":
-            state, progress, action = f"Từ {event['source']} · chờ tải xuống", None, "Tải xuống"
-            self._show_notice(f"{event['source']} chia sẻ {metadata['file_name']} · mở mục Tệp để tải.")
+            state, progress, action = f"Từ {event['source']} · chờ tải", None, "Tải xuống"
+            self._show_notice(f"{event['source']} chia sẻ {metadata['file_name']}")
         elif kind == "FILE_SHARED":
-            state, progress, action = "Đã chia sẻ · chờ peer tải", None, None
+            outcome = self._metadata_states.get(key)
+            state = transport_text(outcome, group=True) if outcome else "Đã chia sẻ metadata"
+            progress, action = None, None
+            self._show_notice(f"Đã chuẩn bị chia sẻ {metadata['file_name']}", toast=False)
         elif kind in ("FILE_RECEIVED", "FILE_PROGRESS"):
             state, progress, action = f"Đang tải · {percent}%", percent, None
+            if kind == "FILE_RECEIVED":
+                self._show_notice(f"Đang tải {metadata['file_name']}", toast=False)
         elif kind == "FILE_COMPLETE":
-            state, progress, action = "Đã tải và kiểm tra SHA-256", 100, "Mở thư mục"
+            state, progress, action = "Đã tải · SHA-256 hợp lệ", 100, "Mở thư mục"
+            self._show_notice(f"Đã tải và kiểm tra {metadata['file_name']}")
         elif kind == "FILE_SENDING":
-            state, progress, action = f"Đang gửi tới {endpoint} · {percent}%", percent, None
+            state, progress, action = f"Đang gửi bytes · {percent}%", percent, None
         elif kind == "FILE_SENT":
-            state, progress, action = f"Đã gửi bytes tới {endpoint}", 100, None
-        elif kind == "FILE_SEND_FAILED":
-            state, progress, action = f"Gửi tới {endpoint} thất bại", percent, None
+            state, progress, action = "Đã gửi bytes qua TCP", 100, None
+            self._show_notice(f"Đã gửi bytes của {metadata['file_name']}", toast=False,
+                              key=("file-sent", key[:2]))
         else:
-            state, progress, action = event.get("text", "Tải thất bại"), None, None
+            state, progress, action = event.get("text", "Truyền tệp thất bại"), None, None
+            if kind != "FILE_SEND_FAILED":
+                self._show_error(state)
+        entry["display_state"] = state, progress, action
         entry["card"].update_state(state, progress, action)
+        file_key = *key[:2], ""
+        self._refresh_inline_file(file_key)
+        if key == file_key and kind in ("FILE_OFFER", "FILE_RECEIVED", "FILE_SHARED"):
+            # Lịch sử có thể đã hiện trước khi metadata đến hàng đợi UI.
+            if file_key not in self._file_cards and any(
+                (row.get("sender_id"), row.get("transfer_id"), "") == file_key for row in self._rendered
+            ):
+                self._scroll_positions[self.selected] = self._scroll_anchor()
+                self._view_changed = True
+                self._clear_messages()
         self._refresh_transfer_badge()
+
+    def _refresh_inline_file(self, key):
+        entry = self.transfers.get(key)
+        if not entry:
+            return
+        card = self._file_cards.get(key)
+        state, progress, action = entry["display_state"]
+        outcome = self._metadata_states.get(key)
+        if outcome:
+            state = f"Metadata · {transport_text(outcome, group=True)}"
+            entry["card"].update_state(state, progress, action)
+        if key[0] == self.chat.peer_id:
+            uploads = [value for transfer_key, value in self.transfers.items()
+                       if transfer_key[:2] == key[:2] and transfer_key[2]]
+            if uploads:
+                active = [item["display_state"][1] for item in uploads
+                          if item["event"] == "FILE_SENDING"]
+                sent = sum(item["event"] == "FILE_SENT" for item in uploads)
+                failed = sum(item["event"] == "FILE_SEND_FAILED" for item in uploads)
+                upload = [f"Đã gửi bytes: {sent}"]
+                if active:
+                    upload.append(f"Đang gửi: {len(active)}")
+                if failed:
+                    upload.append(f"Lỗi: {failed}")
+                state += chr(10) + " · ".join(upload)
+                progress = min(active) if active else (100 if sent and not failed else None)
+                action = "Chi tiết"
+        if card:
+            card.update_state(state, progress, action)
+
+    def _inline_file_action(self, key):
+        if key[0] == self.chat.peer_id:
+            self.transfer_drawer.show()
+        else:
+            self._transfer_action(key)
 
     def _refresh_transfer_badge(self):
         relevant = ("FILE_OFFER", "FILE_RECEIVED", "FILE_PROGRESS", "FILE_SENDING", "STARTING_DOWNLOAD")
@@ -907,10 +1214,15 @@ class MainWindow(QMainWindow):
                 self._show_error(f"Không mở được thư mục {folder}")
         elif entry["event"] == "FILE_OFFER":
             entry["event"] = "STARTING_DOWNLOAD"
-            entry["card"].update_state("Đang chuẩn bị tải", None, None)
+            entry["display_state"] = ("Đang chuẩn bị tải", None, None)
+            entry["card"].update_state(*entry["display_state"])
+            self._refresh_inline_file(key)
+
             def restore():
                 entry["event"] = "FILE_OFFER"
-                entry["card"].update_state("Chờ tải xuống", None, "Tải xuống")
+                entry["display_state"] = ("Chờ tải xuống", None, "Tải xuống")
+                entry["card"].update_state(*entry["display_state"])
+                self._refresh_inline_file(key)
             self.backend.submit("Tải tệp", self.chat.download_file, entry["metadata"], entry["source"],
                                 failed=restore)
 
@@ -919,25 +1231,71 @@ class MainWindow(QMainWindow):
             self.lan_label.setText("●  KHÔNG MỞ ĐƯỢC LAN")
         self._show_notice(text, error=True)
 
-    def _show_notice(self, text, *, error=False):
-        self.banner.setProperty("severity", "error" if error else "info")
-        self.banner.style().unpolish(self.banner)
-        self.banner.style().polish(self.banner)
-        self.banner_text.setText(text)
-        self.banner.show()
+    def _open_notifications(self):
+        self._notice_unseen = 0
+        self.notice_button.setText("Thông báo")
+        self.notice_button.setToolTip("Trung tâm thông báo")
+        self.notice_drawer.show()
+
+    def _show_notice(self, text, *, error=False, banner=False, toast=True, key=None, interval=4):
+        now = monotonic()
+        key = key or text
+        if now - self._notice_times.get(key, -float("inf")) < interval:
+            return
+        self._notice_times[key] = now
+        if len(self._notice_times) > 200:
+            self._notice_times = {k: stamp for k, stamp in self._notice_times.items() if now - stamp < 90}
+        if error or banner:
+            self.banner.setProperty("severity", "error" if error else "info")
+            self.banner.style().unpolish(self.banner)
+            self.banner.style().polish(self.banner)
+            self.banner_text.setText(text)
+            self.banner.show()
         self.notice_drawer.empty.hide()
         entry = frame("transferRow")
         layout = QVBoxLayout(entry)
         layout.addWidget(label(f"{datetime.now():%H:%M:%S}  ·  {text}", wrap=True))
         self.notice_drawer.rows.insertWidget(1, entry)
         self.notices.append(entry)
-        if len(self.notices) > 40:
+        if len(self.notices) > 80:
             self.notices.pop(0).deleteLater()
+        if not self.notice_drawer.isVisible():
+            self._notice_unseen += 1
+            self.notice_button.setText(f"Thông báo {min(self._notice_unseen, 99)}")
+            self.notice_button.setToolTip(f"{self._notice_unseen} thông báo mới")
+        if toast:
+            self._pending_toasts.append((now, text, error))
+            if not self.toast_timer.isActive():
+                self._advance_toast()
+
+    def _advance_toast(self):
+        while self._pending_toasts and monotonic() - self._pending_toasts[0][0] > 6:
+            self._pending_toasts.popleft()
+        if not self._pending_toasts:
+            self.toast.hide()
+            return
+        _, text, error = self._pending_toasts.popleft()
+        self.toast.setProperty("severity", "error" if error else "info")
+        self.toast.style().unpolish(self.toast)
+        self.toast.style().polish(self.toast)
+        self.toast_text.setText(text[:200])
+        self._place_toast()
+        self.toast.show()
+        self.toast.raise_()
+        self.toast_timer.start()
+
+    def _place_toast(self):
+        width = min(360, self.centralWidget().width() // 2)
+        self.toast.setFixedWidth(width)
+        self.toast.adjustSize()
+        self.toast.move(self.centralWidget().width() - width - 18,
+                        self.centralWidget().height() - self.toast.height() - 112)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if hasattr(self, "composer"):
             self._update_actions()
+            self._place_toast()
 
     def closeEvent(self, event):
         if self._can_close:
@@ -949,7 +1307,7 @@ class MainWindow(QMainWindow):
             self._update_actions()
             for drawer in (self.notice_drawer, self.invite_drawer, self.transfer_drawer):
                 drawer.hide()
-            self._show_notice("Đang đóng phiên LAN Chat…")
+            self._show_notice("Đang đóng phiên LAN Chat…", banner=True, toast=False)
             self.backend.shutdown()
 
     def _finish_close(self):
@@ -958,17 +1316,25 @@ class MainWindow(QMainWindow):
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="LAN Chat Desktop")
     parser.add_argument("--name", required=True, help="Tên hiển thị của bạn")
     parser.add_argument("--port", type=int, default=DEFAULT_TCP_PORT, help="Cổng TCP")
     parser.add_argument("--broadcast", default=BROADCAST_IP, help="auto hoặc IPv4 broadcast")
     parser.add_argument("--downloads-dir", default="downloads", help="Thư mục tệp nhận")
+    parser.add_argument("--profile", default="default", help="Profile cục bộ; mỗi phiên chạy đồng thời dùng profile riêng")
     args = parser.parse_args()
     if not args.name.strip() or not 1 <= args.port <= 65535:
         parser.error("Tên phải có nội dung và cổng TCP nằm trong khoảng 1–65535")
     app = QApplication(sys.argv[:1])
     apply_theme(app)
-    backend = GuiBackend(args.name.strip(), args.port, args.broadcast, args.downloads_dir)
+    try:
+        backend = GuiBackend(args.name.strip(), args.port, args.broadcast, args.downloads_dir,
+                             profile_dir=profile_path(args.profile))
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     window = MainWindow(backend)
     window.show()
     backend.start()

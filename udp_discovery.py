@@ -22,7 +22,8 @@ class UDPDiscovery:
     def __init__(self, peer_id: str, name: str, tcp_port: int,
                  registry: PeerRegistry, status: str = "online",
                  broadcast_ip: str = BROADCAST_IP, udp_port: int = UDP_PORT,
-                 on_peer_event: Callable[[str, dict], None] | None = None) -> None:
+                 on_peer_event: Callable[[str, dict], None] | None = None,
+                 on_error: Callable[[str], None] | None = None) -> None:
         """Khởi tạo UDPDiscovery, kiểm tra tính hợp lệ của tham số qua protocol."""
         # Kiểm tra tính hợp lệ ngay lúc khởi tạo qua protocol
         encode_discovery_hello(peer_id, name, tcp_port, status)
@@ -36,6 +37,9 @@ class UDPDiscovery:
         self._source_ip = ""
         self.udp_port = udp_port
         self.on_peer_event = on_peer_event
+        self.on_error = on_error
+        self._broadcast_error = ""
+        self._error_lock = threading.Lock()
 
         self._status = status
         self._status_lock = threading.Lock()
@@ -130,14 +134,16 @@ class UDPDiscovery:
                 self._get_status(),
             )
             sock.sendto(data, (self.broadcast_ip, self.udp_port))
-        except ValueError:
-            # Gói tin vượt quá BUFFER_SIZE quy định
-            pass
-        except OSError:
-            # Mạng có thể tạm ngắt kết nối; chu kỳ sau sẽ thử lại
-            pass
+            with self._error_lock:
+                self._broadcast_error = ""
+        except (ValueError, OSError) as exc:
+            reason = str(exc)
+            with self._error_lock:
+                if reason != self._broadcast_error and self.on_error:
+                    self.on_error(f"UDP broadcast: {reason}")
+                self._broadcast_error = reason
         finally:
-            if own_socket:
+            if own_socket and sock is not None:
                 sock.close()
 
     def _broadcaster_loop(self) -> None:
@@ -158,10 +164,10 @@ class UDPDiscovery:
                 self._handle_packet(data, address[0])
             except socket.timeout:
                 pass
-            except OSError:
-                if self._stop_event.is_set():
-                    break
-                raise
+            except OSError as exc:
+                if not self._stop_event.is_set() and self.on_error:
+                    self.on_error(f"UDP listener: {exc}")
+                break
 
             # Quét và xóa các peer không gửi HELLO quá PEER_TIMEOUT (10 giây)
             for peer in self.registry.remove_expired_peers(PEER_TIMEOUT):

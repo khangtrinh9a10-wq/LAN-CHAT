@@ -39,13 +39,14 @@ class TCPWriter:
         self.thread = threading.Thread(target=self._run, daemon=True, name=name)
         self.thread.start()
 
-    def send(self, message: dict, done: threading.Event | None = None) -> None:
+    def send(self, message: dict, done: threading.Event | None = None, *,
+             result: Callable[[str | None], None] | None = None) -> None:
         """Đưa frame vào hàng đợi mà không chờ socket hoặc chờ chỗ trống."""
         with self._lock:
             if self._stopped:
                 raise OSError("Luồng gửi TCP đã dừng")
             try:
-                self._queue.put_nowait((message, done))
+                self._queue.put_nowait((message, done, result))
             except queue.Full:
                 raise SendQueueFull("Hàng đợi gửi TCP đã đầy") from None
 
@@ -58,10 +59,12 @@ class TCPWriter:
             discarded = 0
             while True:
                 try:
-                    message, done = self._queue.get_nowait()
+                    message, done, result = self._queue.get_nowait()
                 except queue.Empty:
                     break
                 discarded += message["type"] in _USER_FRAMES
+                if result is not None:
+                    result("Kết nối đóng trước khi gửi")
                 if done is not None:
                     done.set()
             self._queue.put_nowait(None)
@@ -69,16 +72,23 @@ class TCPWriter:
 
     def _run(self) -> None:
         while (item := self._queue.get()) is not None:
-            message, done = item
+            message, done, result = item
             user_frame = int(message["type"] in _USER_FRAMES)
             try:
                 self._send(message)
             except OSError as exc:
+                if result is not None:
+                    result(str(exc))
                 self._on_error(exc, user_frame + self.stop(), True)
                 return
             except ValueError as exc:
+                if result is not None:
+                    result(str(exc))
                 # Validation/framing thất bại trước khi ghi bytes. Socket còn dùng được.
                 self._on_error(exc, user_frame, False)
+            else:
+                if result is not None:
+                    result(None)
             finally:
                 if done is not None:
                     done.set()

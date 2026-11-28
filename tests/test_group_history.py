@@ -1,4 +1,4 @@
-"""Kiểm thử framing, xác minh host và truyền lịch sử dài qua TCP thật."""
+"""Kiểm thử framing, xác minh peer và truyền lịch sử dài qua TCP thật."""
 
 import json
 import socket
@@ -16,8 +16,9 @@ from test_private_chat import wait_until
 
 class GroupHistoryTests(unittest.TestCase):
     def history(self, count=1, length=20):
+        start = time.time()
         return [{"type": TYPE_GROUP_CHAT, "group_id": "room", "sender_id": "host",
-                 "msg_id": f"message-{i}", "content": "x" * length, "timestamp": time.time()}
+                 "msg_id": f"message-{i}", "content": "x" * length, "timestamp": start + i}
                 for i in range(count)]
 
     def test_chunks_fit_frames_and_reassemble_unicode_and_long_messages(self):
@@ -44,7 +45,7 @@ class GroupHistoryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_tcp_message(frame)
 
-    def test_history_only_from_host_and_commits_after_a_valid_final_chunk(self):
+    def test_history_identity_and_commits_after_a_valid_final_chunk(self):
         manager = GroupChatManager("member", PeerRegistry(), lambda *args: None)
         room = GroupRoom("room", "Nhóm", "host", "member")
         room.history = self.history()
@@ -53,13 +54,15 @@ class GroupHistoryTests(unittest.TestCase):
                                     data="[", final=False)
         with self.assertRaises(ValueError):
             manager._receive_history(room, GroupLink("other", None), frame)
-        manager._receive_history(room, GroupLink("host", None), frame)
+        link = GroupLink("host", None)
+        room.links["host"] = link
+        manager._receive_history(room, link, frame)
         self.assertEqual(room.history, original)
         with self.assertRaises(ValueError):
-            manager._receive_history(room, GroupLink("host", None), frame)
+            manager._receive_history(room, link, frame)
         invalid = dict(frame, sequence=1, data="bad-json]", final=True)
         with self.assertRaises(ValueError):
-            manager._receive_history(room, GroupLink("host", None), invalid)
+            manager._receive_history(room, link, invalid)
         self.assertEqual(room.history, original)
         self.assertFalse(room.history_synced)
 

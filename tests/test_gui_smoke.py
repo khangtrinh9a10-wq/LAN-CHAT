@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import socket
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -40,11 +41,13 @@ class DesktopSmokeTests(unittest.TestCase):
             QTest.qWait(15)
         self.fail(description)
 
-    def make_peer(self, name):
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
-        backend = GuiBackend(name, port, "127.0.0.1", str(self.root / name))
+    def make_peer(self, name, *, profile_dir=None, port=None):
+        if port is None:
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+        backend = GuiBackend(name, port, "127.0.0.1", str(self.root / name),
+                             profile_dir=profile_dir)
         backend.chat.discovery.udp_port = self.udp_port
         window = MainWindow(backend)
         self.windows.append(window)
@@ -71,21 +74,122 @@ class DesktopSmokeTests(unittest.TestCase):
         self.assertTrue(dialog.accept_button.isEnabled())
         dialog.accept_button.click()
 
-    def test_desktop_flow_with_three_live_peers(self):
+    def run_with_peers(self, test):
         with tempfile.TemporaryDirectory() as directory:
             self.root = Path(directory)
             self.windows = []
-            # Tách UDP khỏi các GUI LAN Chat người dùng đang chạy trên port 9999.
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
                 udp.bind(("127.0.0.1", 0))
                 self.udp_port = udp.getsockname()[1]
             try:
-                self.run_flow()
+                test()
             finally:
                 for window in self.windows:
                     window.close()
                 self.wait(lambda: all(not w.isVisible() for w in self.windows),
                           "Các worker không dừng khi đóng cửa sổ", timeout=12)
+
+    def test_desktop_flow_with_three_live_peers(self):
+        self.run_with_peers(self.run_flow)
+
+    def test_stable_identity_presence_and_reconnect_after_restart(self):
+        self.run_with_peers(self.run_restart_flow)
+
+    def run_restart_flow(self):
+        from protocol import encode_discovery_hello
+
+        profile = self.root / "profile-b"
+        a = self.make_peer("An", profile_dir=self.root / "profile-a")
+        b = self.make_peer("Bình", profile_dir=profile)
+        c = self.make_peer("Bình", profile_dir=self.root / "profile-c")
+        an, binh, other = (window.chat.peer_id for window in (a, b, c))
+        self.assertNotEqual(binh, other)
+
+        def hello(window, peer, ip="127.0.0.1", status="online"):
+            data = encode_discovery_hello(peer.chat.peer_id, peer.chat.name, peer.chat.port, status)
+            window.chat.discovery._handle_packet(data, ip)
+
+        def expire_b():
+            registry = a.chat.registry
+            with registry._lock:
+                registry._peers[binh]["last_seen"] -= 11
+            for peer in registry.remove_expired_peers():
+                a.chat._on_peer_event("offline", peer)
+
+        def rows():
+            return [a.peer_list.item(index).data(Qt.ItemDataRole.UserRole)
+                    for index in range(a.peer_list.count())]
+
+        hello(a, b)
+        hello(a, c)
+        hello(b, a)
+        self.wait(lambda: ("peer", binh) in rows() and ("peer", other) in rows(), "Thiếu peer trùng tên")
+        self.pick(a.peer_list, ("peer", binh))
+        self.wait(lambda: binh in a.connected and not a._busy, "Không mở được kết nối ban đầu")
+        a.composer.setPlainText("Lịch sử được giữ sau khi peer restart")
+        self.wait(a.send_button.isEnabled, "Chưa gửi được vào hội thoại")
+        a.send_button.click()
+        self.wait(lambda: any(m["content"] == "Lịch sử được giữ sau khi peer restart"
+                              for m in a._rendered), "Thiếu lịch sử trước restart")
+        a.composer.setPlainText("Nháp cho Bình")
+        for _ in range(10):
+            expire_b()
+            self.wait(lambda: binh not in a.online, "Chưa chuyển Offline")
+            self.assertEqual(rows().count(("peer", binh)), 1)
+            self.assertIn(binh, a.connected)  # UDP hết hạn không đóng TCP sống.
+            for _ in range(4):
+                hello(a, b, "127.0.0.2", "away")
+            self.wait(lambda: binh in a.online and a.peers[binh]["status"] == "away", "Chưa cập nhật Away")
+            self.assertEqual(a.chat.registry.get_peer(binh)["ip"], "127.0.0.2")
+            hello(a, b)
+            self.wait(lambda: a.peers[binh]["status"] == "online", "Chưa chuyển Online")
+        self.assertEqual(rows().count(("peer", binh)), 1)
+        self.assertEqual(rows().count(("peer", other)), 1)
+        self.assertEqual(a.composer.toPlainText(), "Nháp cho Bình")
+        b.close()
+        self.wait(lambda: not b.isVisible() and binh not in a.connected, "Peer cũ chưa dừng")
+        expire_b()
+        self.wait(lambda: binh not in a.online, "Peer cũ chưa hết hạn")
+        self.assertFalse(a.reconnect_button.isEnabled())
+        with socket.socket() as old_port:
+            old_port.bind(("127.0.0.1", b.chat.port))
+            new = self.make_peer("Bình", profile_dir=profile)
+        self.assertNotEqual(new.chat.port, b.chat.port)
+        self.assertEqual(new.chat.peer_id, binh)
+        hello(a, new)
+        hello(new, a)
+        self.wait(a.reconnect_button.isEnabled, "Không cho kết nối lại khi peer trở lại")
+        self.assertEqual(a.chat.registry.get_peer(binh)["tcp_port"], new.chat.port)
+        self.assertEqual(rows().count(("peer", binh)), 1)
+
+        blocked = threading.Event()
+        release = threading.Event()
+        from app import connect_to_peer
+
+        def slow_connect(*args):
+            blocked.set()
+            if not release.wait(3):
+                raise TimeoutError("Test chưa giải phóng kết nối")
+            raise ConnectionRefusedError("Kiểm thử lỗi mạng")
+
+        with patch("app.connect_to_peer", side_effect=slow_connect):
+            a.reconnect_button.click()
+            try:
+                self.wait(lambda: blocked.is_set() and "Đang kết nối" in a.subtitle.text(),
+                          "Qt không cập nhật trong lúc connect() đang chờ")
+                a.composer.insertPlainText(" thêm")
+                self.assertIn(" thêm", a.composer.toPlainText())
+            finally:
+                release.set()
+            self.wait(lambda: "thất bại" in a.banner_text.text() and not a._busy,
+                      "Thiếu trạng thái thất bại")
+        with patch("app.connect_to_peer", wraps=connect_to_peer) as connection:
+            a.reconnect_button.click()
+            self.wait(lambda: binh in a.connected and not a._busy, "TCP mới không kết nối được")
+            self.assertEqual(connection.call_args.args, ("127.0.0.1", new.chat.port))
+        self.assertIn("Nháp cho Bình", a.composer.toPlainText())
+        self.assertTrue(any(m["content"] == "Lịch sử được giữ sau khi peer restart" for m in a._rendered))
+        self.assertEqual(a.selected, ("peer", binh))
 
     def run_flow(self):
         a, b, c = [self.make_peer(name) for name in ("An", "Bình", "Chi")]
@@ -109,6 +213,8 @@ class DesktopSmokeTests(unittest.TestCase):
         self.wait(lambda: any(m["content"] == "Chào An qua TCP" for m in a._rendered),
                   "Tin riêng chưa hiển thị")
         self.assertEqual(a.composer.toPlainText(), "Tôi đang gõ dở")
+        self.wait(lambda: any("Đã gửi TCP" in widget.text() for widget, _ in b._tx_labels.values()),
+                  "Bubble chưa hiển thị kết quả ghi TCP")
         self.assertEqual(a.chat.chat_manager.get_unread_count(binh), 0)
         b.backend.submit("Gửi liên tiếp", lambda: [b.chat.send_chat(f"Tin liên tiếp {i}") for i in range(3)])
         self.wait(lambda: sum(m["content"].startswith("Tin liên tiếp") for m in a._rendered) == 3,
@@ -116,7 +222,7 @@ class DesktopSmokeTests(unittest.TestCase):
         self.assertEqual(a.chat.chat_manager.get_unread_count(binh), 0)
         self.wait(lambda: not a.unread.get(binh), "Phòng đang xem vẫn hiện badge unread")
         self.pick(c.peer_list, ("peer", binh))
-        self.wait(lambda: c.active == ("peer", binh) and chi in b.connected,
+        self.wait(lambda: c.active == ("peer", binh) and chi in b.connected and not c._busy,
                   "Peer thứ ba bị từ chối khi Bình đang chat với An")
         self.assertEqual(b.chat.chat_manager.get_active_conversation(), an)
         self.pick(c.peer_list, ("peer", an))
@@ -192,7 +298,7 @@ class DesktopSmokeTests(unittest.TestCase):
         self.assertEqual(len(a.connected), 2)
         self.pick(a.group_list, automatic)
         self.wait(lambda: a.active == automatic and not a._busy, "Không mở lại nhóm chạy nền")
-        a.close_chat_button.click()
+        a.end_group_action.trigger()
         self.wait(lambda: all(automatic[1] not in w.rooms for w in self.windows) and not a._busy,
                   "Không đóng được nhóm tự nhận")
         self.pick(a.peer_list, ("peer", binh))
@@ -259,34 +365,49 @@ class DesktopSmokeTests(unittest.TestCase):
         self.assertEqual(sum(m["content"] == "Chào cả nhóm!" for m in c._rendered), 1)
         self.assertEqual(c.rooms[group[1]]["unread"], 0)
 
+        a.close_chat_button.click()
+        self.wait(lambda: group[1] not in a.rooms and group[1] in b.rooms and group[1] in c.rooms
+                  and an not in b.rooms[group[1]]["members"], "Người tạo rời làm đóng cả nhóm")
+        self.wait(lambda: chi in b.rooms[group[1]]["members"] and
+                  binh in c.rooms[group[1]]["members"], "Hai link trực tiếp chưa sẵn sàng")
+        b.composer.setPlainText("Tin trực tiếp sau khi người tạo rời")
+        self.wait(b.send_button.isEnabled, "Chưa gửi được vào nhóm đang chọn")
+        b.send_button.click()
+        self.wait(lambda: any(m["content"] == "Tin trực tiếp sau khi người tạo rời" for m in c._rendered),
+                  "Hai thành viên còn lại không chat trực tiếp được")
+
         file = self.root / "Báo cáo thử.txt"
         content = "Dữ liệu file qua TCP\n".encode() * 15000
         file.write_bytes(content)
         with patch("gui.QFileDialog.getOpenFileName", return_value=(str(file), "")):
             b.pick_button.click()
-        self.wait(lambda: any(t["event"] == "FILE_OFFER" for t in a.transfers.values()) and
-                  any(t["event"] == "FILE_OFFER" for t in c.transfers.values()), "Thiếu thông báo tệp")
-        key = next(key for key, entry in a.transfers.items() if entry["event"] == "FILE_OFFER")
+        self.wait(lambda: any(t["event"] == "FILE_OFFER" for t in c.transfers.values()),
+                  "Thiếu thông báo tệp trực tiếp sau khi người tạo rời")
+        key = next(key for key, entry in c.transfers.items() if entry["event"] == "FILE_OFFER")
         self.assertFalse((self.root / "Chi" / file.name).exists())
-        a.transfer_drawer.show()
-        a.transfers[key]["card"].action.click()
-        self.wait(lambda: a.transfers[key]["event"] == "FILE_COMPLETE", "Tải tệp không hoàn tất")
-        self.assertEqual((self.root / "An" / file.name).read_bytes(), content)
-        self.assertEqual(a.transfers[key]["card"].progress.value(), 100)
+        c.transfer_drawer.show()
+        c.transfers[key]["card"].action.click()
+        self.wait(lambda: c.transfers[key]["event"] == "FILE_COMPLETE", "Tải tệp không hoàn tất")
+        self.assertEqual((self.root / "Chi" / file.name).read_bytes(), content)
+        self.assertEqual(c.transfers[key]["card"].progress.value(), 100)
+        self.wait(lambda: key in c._file_cards and c._file_cards[key].progress.value() == 100,
+                  "File card trong hội thoại chưa cập nhật")
+        self.assertEqual(c._file_cards[key].action.text(), "Mở thư mục")
         self.wait(lambda: any(t["event"] == "FILE_SENT" for t in b.transfers.values()), "Thiếu trạng thái gửi")
-        self.wait(lambda: any("Đã tải" in m["display"] for m in a._rendered),
+        self.wait(lambda: any("Đã tải" in m["display"] for m in c._rendered),
                   "Lịch sử chưa cập nhật trạng thái tệp")
-        self.assertEqual(a.chat.get_group_unread_count(group[1]), 0)
-        a.transfer_drawer.hide()
-        a.resize(820, 560)
+        self.assertEqual(c.chat.get_group_unread_count(group[1]), 0)
+        c.transfer_drawer.hide()
+        c.resize(820, 560)
         self.qt.processEvents()
-        self.assertGreater(a.timeline.width(), 300)
+        self.assertGreater(c.timeline.width(), 300)
         if capture := os.environ.get("LAN_CHAT_SMOKE_CAPTURE"):
-            a.grab().save(capture)
-        a.resize(1150, 750)
+            c.grab().save(capture)
+        c.resize(1150, 750)
         self.qt.processEvents()
-        a.close_chat_button.click()
-        self.wait(lambda: group[1] not in b.rooms and group[1] not in c.rooms, "Nhóm chưa đóng")
+        b.close_chat_button.click()
+        self.wait(lambda: group[1] not in b.rooms and not b._busy and
+                  group[1] in c.rooms, "Rời riêng làm ảnh hưởng phòng của Chi")
         self.wait(lambda: group[1] in b.archived_rooms, "Thiếu phòng đã đóng trong lịch sử")
         self.pick(b.peer_list, ("peer", an))
         self.wait(lambda: b.active == ("peer", an), "Không chuyển được khỏi nhóm đã đóng")

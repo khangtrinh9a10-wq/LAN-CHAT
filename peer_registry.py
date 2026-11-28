@@ -28,12 +28,13 @@ class PeerRegistry:
         """Client: lấy bản sao thông tin peer để mở kết nối TCP."""
         with self._lock:
             peer = self._peers.get(peer_id)
-            return dict(peer) if peer else None
+            return dict(peer) if peer and time.monotonic() - peer["last_seen"] <= PEER_TIMEOUT else None
 
     def get_online_peers(self) -> list[dict]:
         """Cả hai: lấy danh sách peer hiện diện để hiển thị."""
         with self._lock:
-            peers = [dict(peer) for peer in self._peers.values()]
+            now = time.monotonic()
+            peers = [dict(peer) for peer in self._peers.values() if now - peer["last_seen"] <= PEER_TIMEOUT]
         return sorted(peers, key=lambda peer: (peer["name"].lower(), peer["peer_id"]))
 
     def remove_expired_peers(self, timeout: float = PEER_TIMEOUT) -> list[dict]:

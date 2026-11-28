@@ -1,4 +1,4 @@
-"""Phòng chat nhóm dạng host chuyển tiếp qua các kết nối TCP riêng."""
+"""Phòng chat nhóm Full Mesh với một kết nối TCP cho mỗi cặp thành viên."""
 
 import json
 import socket
@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from peer_registry import PeerRegistry
-from protocol import (GROUP_MESSAGE_TYPES, TYPE_GROUP_CHAT, TYPE_GROUP_CLOSE, TYPE_GROUP_DECLINE,
+from protocol import (GROUP_MESSAGE_TYPES, GROUP_MESH_VERSION, TYPE_GROUP_LINK, TYPE_GROUP_LINK_ACCEPT, TYPE_GROUP_CHAT, TYPE_GROUP_CLOSE, TYPE_GROUP_DECLINE,
                       TYPE_GROUP_INVITE, TYPE_GROUP_JOIN, TYPE_GROUP_LEAVE,
                       TYPE_GROUP_MEMBERS, TYPE_GROUP_FILE_ANNOUNCE, TYPE_GROUP_HISTORY, build_group_message,
                       build_group_history_chunks, validate_group_history,
@@ -19,19 +19,23 @@ from tcp_transport import (TCP_CLOSE_GRACE, ChatSession, TCPHeartbeat, TCPWriter
 
 GROUP_HANDSHAKE_TIMEOUT = 5.0
 GROUP_INVITE_TIMEOUT = 35.0
+MESH_RETRY_INTERVAL = 0.5
 
 
 @dataclass(eq=False)
 class GroupLink(ChatSession):
-    """Một đầu TCP nối host với một thành viên của nhóm."""
+    """Một đầu TCP nối hai thành viên của cùng nhóm."""
 
     direction: str = "group"
+    membership_id: str = ""
+    history_parts: list[str] = field(default_factory=list, init=False)
+    history_synced: bool = field(default=False, init=False)
     writer: TCPWriter | None = field(default=None, init=False)
 
-    def enqueue(self, message: dict, done: threading.Event | None = None) -> None:
+    def enqueue(self, message: dict, done: threading.Event | None = None, *, result=None) -> None:
         if self.writer is None or self.closed.is_set():
             raise OSError("Kết nối nhóm không sẵn sàng")
-        self.writer.send(message, done)
+        self.writer.send(message, done, result=result)
 
     def close(self) -> None:
         """Đóng socket và đánh thức receiver đang chờ."""
@@ -46,7 +50,7 @@ class GroupRoom:
 
     group_id: str
     name: str
-    host_id: str
+    creator_id: str
     self_id: str
     links: dict[str, GroupLink] = field(default_factory=dict)
     members: set[str] = field(default_factory=set)
@@ -54,22 +58,28 @@ class GroupRoom:
     seen_ids: set[str] = field(default_factory=set)
     seen_files: set[tuple[str, str]] = field(default_factory=set)
     pending_invites: set[str] = field(default_factory=set)
-    members_initialized: bool = False
+    roster: dict[str, str] = field(default_factory=dict)
+    retired: set[str] = field(default_factory=set)
+    pending_links: set[str] = field(default_factory=set)
+    membership_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     history_synced: bool = False
-    history_parts: list[str] = field(default_factory=list)
+    last_sent_timestamp: float = 0.0
+    closed: bool = False
     lock: threading.RLock = field(default_factory=threading.RLock)
 
-    @property
-    def is_host(self) -> bool:
-        """Cho biết peer hiện tại có phải host chuyển tiếp hay không."""
-        return self.host_id == self.self_id
+    def __post_init__(self) -> None:
+        self.roster[self.membership_id] = self.self_id
+        self.members.add(self.self_id)
 
     def snapshot(self, *, include_history: bool = True) -> dict:
         """Lấy bản sao thông tin nhóm để hiển thị an toàn giữa các thread."""
         with self.lock:
             state = {"group_id": self.group_id, "name": self.name,
-                     "host_id": self.host_id, "members": sorted(self.members),
+                     "creator_id": self.creator_id, "members": sorted(self.members),
+                     "offline_members": sorted(set(self.roster.values()) - self.members),
                      "history_synced": self.history_synced}
+            if self.history:
+                state["preview"] = dict(self.history[-1])
             if include_history:
                 state["history"] = [dict(item) for item in self.history]
             return state
@@ -92,6 +102,7 @@ class GroupChatManager:
         self._cancel_invites = threading.Event()
         self._invite_sockets: set[socket.socket] = set()
         self._threads: list[threading.Thread] = []
+        self._mesh_worker: threading.Thread | None = None
 
     def get_room(self, group_id: str) -> GroupRoom | None:
         """Lấy phòng theo ID; nội dung phòng dùng lock riêng."""
@@ -105,7 +116,7 @@ class GroupChatManager:
         return [room.snapshot(include_history=include_history) for room in rooms]
 
     def create_group(self, name: str, peer_ids: list[str]) -> GroupRoom:
-        """Host: mời nhiều peer đồng thời, mỗi peer qua một TCP socket."""
+        """Người tạo: mời nhiều peer đồng thời vào phòng Full Mesh."""
         if not name.strip():
             raise ValueError("Tên nhóm không được rỗng")
         targets = list(dict.fromkeys(peer_ids))
@@ -114,8 +125,7 @@ class GroupChatManager:
         peers = self._lookup_peers(targets)
 
         room = GroupRoom(uuid.uuid4().hex, name.strip(), self.self_id, self.self_id)
-        room.members.add(self.self_id)
-        room.members_initialized = room.history_synced = True
+        room.history_synced = True
         with self._lock:
             self._rooms[room.group_id] = room
         workers = self._start_invites(room, peers)
@@ -128,15 +138,15 @@ class GroupChatManager:
             with self._lock:
                 self._rooms.pop(room.group_id, None)
             raise OSError("Không peer nào tham gia được phòng nhóm")
-        self._broadcast_members(room)
+        self._ensure_mesh_worker()
         self._notify("created", room)
         return room
 
     def invite_peers(self, group_id: str, peer_ids: list[str]) -> None:
-        """Host: mời thêm người vào phòng đã có."""
+        """Thành viên: mời thêm người vào phòng đang tham gia."""
         room = self.get_room(group_id)
-        if room is None or not room.is_host:
-            raise ValueError("Chỉ host của phòng đang mở mới có thể mời thêm người")
+        if room is None:
+            raise ValueError("Không tìm thấy phòng đang tham gia")
         if not self._start_invites(room, self._lookup_peers(dict.fromkeys(peer_ids))):
             raise ValueError("Các peer đã ở trong phòng hoặc đang được mời")
 
@@ -154,7 +164,8 @@ class GroupChatManager:
         for peer in peers:
             peer_id = peer["peer_id"]
             with room.lock:
-                if peer_id in room.members or peer_id in room.pending_invites:
+                if (room.closed or peer_id in room.members or peer_id in room.pending_invites
+                        or peer_id in room.pending_links):
                     continue
                 room.pending_invites.add(peer_id)
             worker = threading.Thread(target=self._invite_peer, args=(room, peer),
@@ -164,7 +175,7 @@ class GroupChatManager:
         return workers
 
     def _invite_peer(self, room: GroupRoom, peer: dict) -> None:
-        """Host: bắt tay GROUP_INVITE/GROUP_JOIN với một thành viên."""
+        """Người mời: thiết lập link đầu tiên cho thành viên mới."""
         conn = None
         link = None
         joined = False
@@ -178,7 +189,9 @@ class GroupChatManager:
                 self._invite_sockets.add(conn)
             conn.settimeout(GROUP_HANDSHAKE_TIMEOUT)
             send_message(conn, build_group_message(TYPE_GROUP_INVITE,
-                         room.group_id, self.self_id, group_name=room.name))
+                         room.group_id, self.self_id, group_name=room.name,
+                         creator_id=room.creator_id, membership_id=room.membership_id,
+                         mesh_version=GROUP_MESH_VERSION))
             conn.settimeout(GROUP_INVITE_TIMEOUT)
             reply = recv_frame(conn)
             if reply is None:
@@ -191,17 +204,9 @@ class GroupChatManager:
                     reply["peer_id"] != peer["peer_id"]):
                 raise ValueError("GROUP_JOIN không khớp peer được mời")
             conn.settimeout(None)
-            link = GroupLink(peer["peer_id"], conn)
+            link = GroupLink(peer["peer_id"], conn, membership_id=reply["membership_id"])
             with room.lock:
-                with self._lock:
-                    if self._cancel_invites.is_set() or self._rooms.get(room.group_id) is not room:
-                        raise OSError("Phòng nhóm đã đóng")
-                    self._invite_sockets.discard(conn)
-                self._attach_io(room, link)
-                # Chụp mốc lịch sử và đăng ký link trong cùng lock với fan-out tin mới.
-                history = [dict(record) for record in room.history]
-                room.links[link.peer_id] = link
-                room.members.add(link.peer_id)
+                history = self._register_link(room, link, admitted=True)
                 joined = True
             self._start_receiver(room, link)
             self._broadcast_members(room)
@@ -226,87 +231,207 @@ class GroupChatManager:
         validate_tcp_message(opening)
         if opening["type"] != TYPE_GROUP_INVITE:
             raise ValueError("Frame đầu tiên phải là GROUP_INVITE")
-        group_id, host_id = opening["group_id"], opening["peer_id"]
-        with self._lock:
-            allowed = (not self._stop.is_set() and host_id != self.self_id
-                       and group_id not in self._rooms)
-        if not allowed:
-            send_message(conn, build_group_message(TYPE_GROUP_DECLINE,
-                         group_id, self.self_id, reason="duplicate"))
+        group_id, inviter = opening["group_id"], opening["peer_id"]
+        if self._stop.is_set() or inviter == self.self_id or self.get_room(group_id):
+            self._decline(conn, group_id, "duplicate")
             return False
-
         if self.invite_decision is not None:
             reason = self.invite_decision(dict(opening))
             if reason is not None:
-                send_message(conn, build_group_message(TYPE_GROUP_DECLINE,
-                             group_id, self.self_id, reason=reason))
+                self._decline(conn, group_id, reason)
                 return False
 
-        room = GroupRoom(group_id, opening["group_name"], host_id, self.self_id)
-        room.members.update((host_id, self.self_id))
+        room = GroupRoom(group_id, opening["group_name"], opening["creator_id"], self.self_id)
         if history:
             self._merge_history(room, validate_group_history(history, group_id))
-        link = GroupLink(host_id, conn)
+        link = GroupLink(inviter, conn, membership_id=opening["membership_id"])
         with room.lock:
-            room.links[host_id] = link
-        with self._lock:
-            duplicate = group_id in self._rooms or self._stop.is_set()
-            if not duplicate:
-                self._rooms[group_id] = room
-        if duplicate:
-            send_message(conn, build_group_message(TYPE_GROUP_DECLINE,
-                         group_id, self.self_id, reason="duplicate"))
-            return False
-        try:
-            with room.lock:
-                if self._stop.is_set():
-                    raise OSError("Ứng dụng đang dừng")
-                send_message(conn, build_group_message(TYPE_GROUP_JOIN, group_id, self.self_id))
-                conn.settimeout(None)
-                self._attach_io(room, link)
-            # Phát invited trước để GUI khôi phục phòng đang xem trước khi nhận tin.
-            self._notify("invited", room)
-            self._start_receiver(room, link)
-        except (OSError, ValueError):
             with self._lock:
-                self._rooms.pop(group_id, None)
-            raise
+                duplicate = group_id in self._rooms or self._stop.is_set()
+                if not duplicate:
+                    self._rooms[group_id] = room
+            if duplicate:
+                self._decline(conn, group_id, "duplicate")
+                return False
+            try:
+                self._reply_link(conn, room, TYPE_GROUP_JOIN)
+                self._register_link(room, link, admitted=True)
+            except (OSError, ValueError):
+                with self._lock:
+                    self._rooms.pop(group_id, None)
+                raise
+        self._notify("invited", room)
+        self._start_receiver(room, link)
+        self._ensure_mesh_worker()
         return True
 
+    def _decline(self, conn: socket.socket, group_id: str, reason: str) -> None:
+        send_message(conn, build_group_message(TYPE_GROUP_DECLINE, group_id, self.self_id, reason=reason))
+
+    def _reply_link(self, conn: socket.socket, room: GroupRoom, kind: str) -> None:
+        send_message(conn, build_group_message(kind, room.group_id, self.self_id,
+                     membership_id=room.membership_id, mesh_version=GROUP_MESH_VERSION))
+        conn.settimeout(None)
+
+    def _register_link(self, room: GroupRoom, link: GroupLink, *, admitted: bool = False) -> list[dict]:
+        """Đăng ký link và chụp mốc lịch sử khi đang giữ room.lock."""
+        if (self._stop.is_set() or room.closed or link.peer_id in room.links
+                or link.membership_id in room.retired
+                or (not admitted and room.roster.get(link.membership_id) != link.peer_id)):
+            raise OSError("Kết nối nhóm đã cũ hoặc bị trùng")
+        if admitted:
+            for ticket, peer in list(room.roster.items()):
+                if peer == link.peer_id and ticket != link.membership_id:
+                    room.retired.add(ticket)
+                    del room.roster[ticket]
+            room.roster[link.membership_id] = link.peer_id
+        self._attach_io(room, link)
+        room.links[link.peer_id] = link
+        room.members.add(link.peer_id)
+        return [dict(record) for record in room.history]
+
+    def _ensure_mesh_worker(self) -> None:
+        with self._lock:
+            if self._mesh_worker is None and not self._stop.is_set():
+                self._mesh_worker = threading.Thread(target=self._maintain_mesh,
+                                                     name="GROUP-mesh", daemon=True)
+                self._threads.append(self._mesh_worker)
+                self._mesh_worker.start()
+
+    def _maintain_mesh(self) -> None:
+        """Mỗi cặp chỉ peer có ID nhỏ hơn chủ động mở link còn thiếu."""
+        while not self._stop.wait(MESH_RETRY_INTERVAL):
+            with self._lock:
+                rooms = list(self._rooms.values())
+            for room in rooms:
+                with room.lock:
+                    if room.closed:
+                        continue
+                    for ticket, peer_id in room.roster.items():
+                        if (self.self_id >= peer_id or peer_id in room.links
+                                or peer_id in room.pending_invites or peer_id in room.pending_links):
+                            continue
+                        endpoint = self.registry.get_peer(peer_id)
+                        if endpoint is None:
+                            continue
+                        room.pending_links.add(peer_id)
+                        self._start_worker(threading.Thread(
+                            target=self._dial_mesh, args=(room, endpoint, ticket),
+                            name="GROUP-link", daemon=True))
+
+    def _dial_mesh(self, room: GroupRoom, peer: dict, ticket: str) -> None:
+        conn = link = None
+        peer_id = peer["peer_id"]
+        try:
+            conn = connect_to_peer(peer["ip"], peer["tcp_port"])
+            with self._lock:
+                if self._stop.is_set():
+                    return
+                self._invite_sockets.add(conn)
+            conn.settimeout(GROUP_HANDSHAKE_TIMEOUT)
+            send_message(conn, build_group_message(TYPE_GROUP_LINK, room.group_id, self.self_id,
+                         membership_id=room.membership_id, mesh_version=GROUP_MESH_VERSION))
+            reply = recv_frame(conn)
+            if reply is None:
+                return
+            validate_tcp_message(reply)
+            if (reply["type"] != TYPE_GROUP_LINK_ACCEPT or reply["group_id"] != room.group_id
+                    or reply["peer_id"] != peer_id or reply["membership_id"] != ticket):
+                return
+            conn.settimeout(None)
+            candidate = GroupLink(peer_id, conn, membership_id=ticket)
+            with room.lock:
+                history = self._register_link(room, candidate)
+                link = candidate
+            self._start_receiver(room, link)
+            self._mesh_connected(room, link, history)
+        except (OSError, EOFError, ValueError):
+            if link is not None:
+                self._drop_link(room, link)
+        finally:
+            with self._lock:
+                self._invite_sockets.discard(conn)
+            with room.lock:
+                room.pending_links.discard(peer_id)
+            if link is None and conn is not None:
+                close_connection(conn)
+
+    def accept_mesh_link(self, conn: socket.socket, opening: dict) -> bool:
+        """Nhận link trực tiếp từ một thành viên đã có trong roster."""
+        room = self.get_room(opening["group_id"])
+        peer_id, ticket = opening["peer_id"], opening["membership_id"]
+        if room is None or peer_id >= self.self_id:
+            return False
+        link = GroupLink(peer_id, conn, membership_id=ticket)
+        with room.lock:
+            if (room.closed or peer_id in room.links or peer_id in room.pending_invites
+                    or room.roster.get(ticket) != peer_id or ticket in room.retired):
+                return False
+            self._reply_link(conn, room, TYPE_GROUP_LINK_ACCEPT)
+            history = self._register_link(room, link)
+        self._start_receiver(room, link)
+        self._start_worker(threading.Thread(target=self._mesh_connected, args=(room, link, history),
+                                            name="GROUP-sync", daemon=True))
+        return True
+
+    def _mesh_connected(self, room: GroupRoom, link: GroupLink, history: list[dict]) -> None:
+        try:
+            self._broadcast_members(room, only=link)
+            self._notify("joined", room, {"peer_id": link.peer_id})
+            self._send_history(room, link, history)
+        except (OSError, ValueError) as exc:
+            self._drop_link(room, link, str(exc))
+
     def send_chat(self, group_id: str, content: str) -> dict:
-        """Cả hai: gửi CHAT nhóm; host phát tới từng thành viên."""
+        """Gửi trực tiếp một bản tin nhóm tới từng thành viên có link."""
         room = self.get_room(group_id)
         if room is None:
             raise ValueError("Không tìm thấy phòng nhóm")
-        message = build_group_message(TYPE_GROUP_CHAT, group_id, self.self_id,
-                                      content=content, msg_id=uuid.uuid4().hex)
         with room.lock:
+            message = build_group_message(TYPE_GROUP_CHAT, group_id, self.self_id, content=content,
+                                          msg_id=uuid.uuid4().hex, timestamp=self._next_timestamp(room))
+            if not room.links or room.closed:
+                raise OSError("Không còn thành viên kết nối để gửi tin nhóm")
             self._record(room, message)
             self._fan_out(room, message)
         self._notify("sent", room, message)
         return message
 
-    def _fan_out(self, room: GroupRoom, message: dict | None = None,
-                 exclude_peer: str | None = None) -> int:
-        """Đưa frame vào hàng đợi riêng của mỗi link, không chờ sendall()."""
+    def _fan_out(self, room: GroupRoom, message: dict) -> int:
+        """Đưa một bản vào TX Queue của từng thành viên kết nối trực tiếp."""
         rejected = []
         with room.lock:
-            if message is None:
-                message = build_group_message(TYPE_GROUP_MEMBERS, room.group_id,
-                                              self.self_id, members=sorted(room.members))
+            if room.closed:
+                raise OSError("Phòng nhóm đã rời")
             sent = 0
+            is_chat = message["type"] == TYPE_GROUP_CHAT
+            is_file = message["type"] == TYPE_GROUP_FILE_ANNOUNCE
+            targets = sorted((set(room.roster.values()) | set(room.links)) - {self.self_id})
+            action = "tx" if is_chat else "metadata_tx"
+            identity = ({"msg_id": message["msg_id"]} if is_chat else
+                        {"metadata": message["file_metadata"]} if is_file else None)
+            if identity is not None:
+                self._notify(action, room, {**identity, "targets": targets})
+                for offline in set(targets) - room.links.keys():
+                    self._notify(action, room, {**identity, "peer_id": offline,
+                                                "reason": "Thành viên chưa kết nối"})
+
+            def completion(peer_id):
+                return lambda reason: self._notify(action, room, {
+                    **identity, "peer_id": peer_id, "reason": reason,
+                })
+
             for peer_id, link in room.links.items():
-                if peer_id == exclude_peer:
-                    continue
+                result = completion(peer_id) if identity is not None else None
                 try:
-                    link.enqueue(message)
+                    link.enqueue(message, result=result)
                     sent += 1
                 except OSError as exc:
+                    if result is not None:
+                        result(str(exc))
                     rejected.append((link, str(exc)))
         for link, reason in rejected:
-            self._drop_link(room, link, reason, update_members=False)
-        if rejected and room.is_host:
-            self._broadcast_members(room)
+            self._drop_link(room, link, reason)
         return sent
 
     def file_sender_ip(self, group_id: str) -> str:
@@ -329,17 +454,52 @@ class GroupChatManager:
         if room is None:
             raise ValueError("Phòng nhóm đã đóng")
         with room.lock:
+            message = dict(message, timestamp=self._next_timestamp(room))
             if not self._fan_out(room, message):
                 raise OSError("Không gửi được thông báo tệp tới nhóm")
             self._record(room, message)
 
-    def _broadcast_members(self, room: GroupRoom) -> None:
-        """Host: công bố danh sách thành viên mới cho cả nhóm."""
-        self._fan_out(room)
-        self._notify("members", room)
+    def _broadcast_members(self, room: GroupRoom, *, only: GroupLink | None = None) -> None:
+        """Đồng bộ danh sách lượt tham gia và các lượt đã rời."""
+        with room.lock:
+            if room.closed:
+                return
+            message = build_group_message(TYPE_GROUP_MEMBERS, room.group_id, self.self_id,
+                                          roster=dict(room.roster), retired=sorted(room.retired))
+            if only is None:
+                self._fan_out(room, message)
+            else:
+                only.enqueue(message)
+
+    def _merge_members(self, room: GroupRoom, link: GroupLink, message: dict) -> None:
+        if message["peer_id"] != link.peer_id:
+            raise ValueError("GROUP_MEMBERS không khớp peer")
+        with room.lock:
+            if room.closed or room.links.get(link.peer_id) is not link:
+                return
+            retired = room.retired | (set(message["retired"]) - {room.membership_id})
+            roster = {**message["roster"], **room.roster}
+            roster = {ticket: peer for ticket, peer in roster.items()
+                      if ticket not in retired and (peer != self.self_id or ticket == room.membership_id)}
+            if roster == room.roster and retired == room.retired:
+                return
+            room.roster, room.retired = roster, retired
+            departing = [candidate for candidate in room.links.values()
+                         if candidate.membership_id in retired]
+        for candidate in departing:
+            self._drop_link(room, candidate, left=True)
+        self._broadcast_members(room)
+
+    def _next_timestamp(self, room: GroupRoom) -> float:
+        """Giữ thứ tự gửi cục bộ nếu hai lượt gửi cùng mốc thời gian."""
+        room.last_sent_timestamp = max(time.time(), room.last_sent_timestamp + 0.000001)
+        return room.last_sent_timestamp
 
     def _record(self, room: GroupRoom, message: dict) -> bool:
         """Lưu một tin theo msg_id, bỏ qua bản sao nhận lặp."""
+        timestamp = message.get("timestamp", time.time())
+        if type(timestamp) not in (float, int) or not 0 <= timestamp <= 253402300799:
+            raise ValueError("Timestamp nhóm không hợp lệ")
         with room.lock:
             if message["type"] == TYPE_GROUP_FILE_ANNOUNCE:
                 metadata = message["file_metadata"]
@@ -349,16 +509,16 @@ class GroupChatManager:
                 room.seen_files.add(key)
                 room.history.append({"type": TYPE_GROUP_FILE_ANNOUNCE, "group_id": room.group_id,
                                      "sender_id": key[0], "transfer_id": key[1],
-                                     "content": describe_file(metadata), "timestamp": time.time()})
+                                     "content": describe_file(metadata), "timestamp": timestamp})
                 return True
             if message["msg_id"] in room.seen_ids:
                 return False
             room.seen_ids.add(message["msg_id"])
-            room.history.append(dict(message, timestamp=time.time()))
+            room.history.append(dict(message, timestamp=timestamp))
         return True
 
     def _send_history(self, room: GroupRoom, link: GroupLink, history: list[dict]) -> None:
-        """Host: gửi từng phần trên worker mời, không làm đầy TX Queue bằng lịch sử."""
+        """Gửi snapshot từng phần trên worker, giữ chỗ cho tin mới trong TX Queue."""
         for frame in build_group_history_chunks(room.group_id, self.self_id, history):
             done = threading.Event()
             link.enqueue(frame, done)
@@ -366,7 +526,7 @@ class GroupChatManager:
                 raise OSError("Không đồng bộ được lịch sử nhóm")
 
     def _merge_history(self, room: GroupRoom, history: list[dict]) -> None:
-        """Member: ghép lịch sử host với bản lưu cũ và tin đến trực tiếp, bỏ bản trùng."""
+        """Ghép lịch sử từ peer với bản cục bộ và loại bản trùng."""
         with room.lock:
             records, seen_ids, seen_files = [], set(), set()
             for record in history + room.history:
@@ -380,22 +540,26 @@ class GroupChatManager:
                         continue
                     seen_ids.add(record["msg_id"])
                 records.append(dict(record))
+            records.sort(key=lambda record: (record["timestamp"], record["sender_id"],
+                                             record.get("msg_id", record.get("transfer_id", ""))))
             room.history, room.seen_ids, room.seen_files = records, seen_ids, seen_files
 
     def _receive_history(self, room: GroupRoom, link: GroupLink, message: dict) -> None:
         """Member: ráp frame theo thứ tự, chỉ cập nhật lịch sử khi nhận đủ snapshot."""
-        if room.is_host or link.peer_id != room.host_id or message["peer_id"] != room.host_id:
-            raise ValueError("Chỉ host được đồng bộ lịch sử")
+        if link.peer_id != message["peer_id"]:
+            raise ValueError("GROUP_HISTORY không khớp peer")
         with room.lock:
-            if room.history_synced or message["sequence"] != len(room.history_parts):
+            if room.closed or room.links.get(link.peer_id) is not link:
+                raise ValueError("Link đồng bộ lịch sử đã đóng")
+            if link.history_synced or message["sequence"] != len(link.history_parts):
                 raise ValueError("Thứ tự frame lịch sử không hợp lệ")
-            room.history_parts.append(message["data"])
+            link.history_parts.append(message["data"])
             if not message["final"]:
                 return
-            history = validate_group_history(json.loads("".join(room.history_parts)), room.group_id)
+            history = validate_group_history(json.loads("".join(link.history_parts)), room.group_id)
             self._merge_history(room, history)
-            room.history_parts.clear()
-            room.history_synced = True
+            link.history_parts.clear()
+            link.history_synced = room.history_synced = True
         # Lịch sử cũ không phát lại sự kiện message/file, không tăng unread hay tải lại tệp.
         self._notify("history_synced", room, {"count": len(history)})
 
@@ -433,6 +597,8 @@ class GroupChatManager:
     def _start_worker(self, worker: threading.Thread) -> None:
         """Lưu worker dưới lock trước khi chạy."""
         with self._lock:
+            if self._stop.is_set():
+                return
             self._threads[:] = [active for active in self._threads if active.is_alive()]
             self._threads.append(worker)
             worker.start()
@@ -461,58 +627,44 @@ class GroupChatManager:
 
     def _handle_message(self, room: GroupRoom, link: GroupLink,
                         message: dict) -> bool:
-        """Xác minh người gửi, lưu CHAT và chuyển tiếp khi là host."""
-        message_type = message["type"]
-        if message_type in (TYPE_GROUP_CHAT, TYPE_GROUP_FILE_ANNOUNCE):
-            sender_id = message["sender_id"]
-            if room.is_host and sender_id != link.peer_id:
-                raise ValueError("sender_id không khớp kết nối thành viên")
-            if not room.is_host and link.peer_id != room.host_id:
-                raise ValueError("Tin nhóm không đến từ host")
-            is_file = message_type == TYPE_GROUP_FILE_ANNOUNCE
-            if is_file and room.is_host:
-                # Host dùng IP thật của kết nối gửi lời mời chia sẻ.
+        """Kiểm tra danh tính trên socket và xử lý tin đến trực tiếp."""
+        kind = message["type"]
+        identity = message.get("sender_id") if kind in (TYPE_GROUP_CHAT, TYPE_GROUP_FILE_ANNOUNCE) else message.get("peer_id")
+        if identity != link.peer_id:
+            raise ValueError("Người gửi không khớp link nhóm")
+        if kind in (TYPE_GROUP_CHAT, TYPE_GROUP_FILE_ANNOUNCE):
+            is_file = kind == TYPE_GROUP_FILE_ANNOUNCE
+            if is_file:
+                # Link trực tiếp cho biết IP nguồn của FileServer bên chia sẻ.
                 metadata = dict(message["file_metadata"], sender_ip=link.conn.getpeername()[0])
                 message = dict(message, file_metadata=metadata)
             with room.lock:
+                if room.closed or room.links.get(link.peer_id) is not link:
+                    return False
                 recorded = self._record(room, message)
-                if recorded and room.is_host:
-                    self._fan_out(room, message, exclude_peer=link.peer_id)
             if recorded:
                 self._notify("file" if is_file else "message", room, message)
-        elif message_type == TYPE_GROUP_HISTORY:
+        elif kind == TYPE_GROUP_HISTORY:
             self._receive_history(room, link, message)
-        elif message_type == TYPE_GROUP_MEMBERS and not room.is_host:
-            if link.peer_id != room.host_id or message["peer_id"] != room.host_id:
-                raise ValueError("Chỉ host được cập nhật thành viên")
-            members = set(message["members"])
-            if self.self_id not in members or room.host_id not in members:
-                raise ValueError("Danh sách thành viên thiếu host hoặc chính mình")
+        elif kind == TYPE_GROUP_MEMBERS:
+            self._merge_members(room, link, message)
+        elif kind == TYPE_GROUP_LEAVE:
             with room.lock:
-                previous = room.members if room.members_initialized else members
-                joined, left = members - previous, previous - members
-                room.members = members
-                room.members_initialized = True
-            self._notify("members", room)
-            for peer_id in sorted(joined - {self.self_id}):
-                self._notify("joined", room, {"peer_id": peer_id})
-            for peer_id in sorted(left - {self.self_id}):
-                self._notify("left", room, {"peer_id": peer_id})
-        elif message_type == TYPE_GROUP_LEAVE and room.is_host:
-            if message["peer_id"] != link.peer_id:
-                raise ValueError("GROUP_LEAVE không khớp thành viên")
+                room.retired.add(link.membership_id)
+                room.roster.pop(link.membership_id, None)
+            self._drop_link(room, link, left=True)
+            self._broadcast_members(room)
             return False
-        elif message_type == TYPE_GROUP_CLOSE and not room.is_host:
-            if message["peer_id"] != room.host_id:
-                raise ValueError("Chỉ host được đóng nhóm")
+        elif kind == TYPE_GROUP_CLOSE and link.peer_id == room.creator_id:
+            self._close_room(room, None, left=False)
             return False
         else:
-            raise ValueError("Message nhóm không hợp lệ cho vai trò hiện tại")
+            raise ValueError("Message không hợp lệ trên link nhóm")
         return True
 
     def _drop_link(self, room: GroupRoom, link: GroupLink, reason: str | None = None,
-                   *, update_members: bool = True) -> None:
-        """Dọn link bị ngắt, thông báo thành viên hoặc đóng nhóm khi mất host."""
+                   *, left: bool = False) -> None:
+        """Dọn đúng link bị mất. Phòng và các link còn lại tiếp tục hoạt động."""
         with room.lock:
             if room.links.get(link.peer_id) is not link:
                 link.close()
@@ -521,38 +673,47 @@ class GroupChatManager:
             room.members.discard(link.peer_id)
         discarded = link.writer.stop() if link.writer is not None else 0
         link.close()
+        if self._stop.is_set() or room.closed:
+            return
         if discarded:
             reason = f"Gửi thất bại {discarded} frame tới {link.peer_id}: {reason or 'Kết nối đã đóng'}"
-        if reason and not self._stop.is_set():
+        if reason:
             self._notify("error", room, {"peer_id": link.peer_id, "reason": reason})
-        if room.is_host:
-            if update_members:
-                self._broadcast_members(room)
-            self._notify("left", room, {"peer_id": link.peer_id})
-        else:
-            with self._lock:
-                if self._rooms.get(room.group_id) is room:
-                    self._rooms.pop(room.group_id)
-            self._notify("closed", room, {"reason": "Mất kết nối tới host"})
+        self._notify("left" if left else "disconnected", room, {"peer_id": link.peer_id})
 
     def leave_group(self, group_id: str) -> None:
-        """Cả hai: rời nhóm; host đóng nhóm cho mọi thành viên."""
-        with self._lock:
-            room = self._rooms.pop(group_id, None)
+        """Mọi thành viên có thể rời riêng, kể cả người tạo."""
+        room = self.get_room(group_id)
         if room is None:
             raise ValueError("Không tìm thấy phòng nhóm")
-        message_type = TYPE_GROUP_CLOSE if room.is_host else TYPE_GROUP_LEAVE
-        message = build_group_message(message_type, group_id, self.self_id)
+        self._close_room(room, TYPE_GROUP_LEAVE, left=True)
+
+    def close_group(self, group_id: str) -> None:
+        """Người tạo có thể chủ động đóng phòng cho các thành viên đang kết nối."""
+        room = self.get_room(group_id)
+        if room is None or room.creator_id != self.self_id:
+            raise ValueError("Chỉ người tạo mới có quyền đóng phòng nhóm")
+        self._close_room(room, TYPE_GROUP_CLOSE, left=False)
+
+    def _close_room(self, room: GroupRoom, kind: str | None, *, left: bool) -> None:
         with room.lock:
+            if room.closed:
+                return
+            room.closed = True
+            with self._lock:
+                self._rooms.pop(room.group_id, None)
             links = list(room.links.values())
             room.links.clear()
         completions = []
         for link in links:
             if link.heartbeat is not None:
                 link.heartbeat.stop()
+            if kind is None:
+                link.close()
+                continue
             done = threading.Event()
             try:
-                link.enqueue(message, done)
+                link.enqueue(build_group_message(kind, room.group_id, self.self_id), done)
             except OSError:
                 link.close()
             else:
@@ -561,7 +722,7 @@ class GroupChatManager:
         for link, done in completions:
             done.wait(max(0, deadline - time.monotonic()))
             link.close()
-        self._notify("closed", room, {"left": not room.is_host})
+        self._notify("closed", room, {"left": left})
 
     def stop(self) -> None:
         """Đóng mọi phòng nhóm và chờ các worker đang chạy."""

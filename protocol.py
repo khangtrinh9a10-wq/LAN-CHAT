@@ -26,13 +26,17 @@ TYPE_GROUP_HISTORY = "GROUP_HISTORY"
 GROUP_HISTORY_CHUNK_SIZE = min(32768, (MAX_FRAME_SIZE - 512) // 2)
 TYPE_GROUP_LEAVE = "GROUP_LEAVE"
 TYPE_GROUP_CLOSE = "GROUP_CLOSE"
+TYPE_GROUP_LINK = "GROUP_LINK"
+TYPE_GROUP_LINK_ACCEPT = "GROUP_LINK_ACCEPT"
+GROUP_MESH_VERSION = 1
 TYPE_FILE_ANNOUNCE = "FILE_ANNOUNCE"
 TYPE_GROUP_FILE_ANNOUNCE = "GROUP_FILE_ANNOUNCE"
 FILE_ANNOUNCEMENT_TYPES = (TYPE_FILE_ANNOUNCE, TYPE_GROUP_FILE_ANNOUNCE)
 GROUP_MESSAGE_TYPES = frozenset((TYPE_GROUP_INVITE, TYPE_GROUP_JOIN,
                                  TYPE_GROUP_DECLINE, TYPE_GROUP_MEMBERS,
                                  TYPE_GROUP_CHAT, TYPE_GROUP_LEAVE,
-                                 TYPE_GROUP_CLOSE, TYPE_GROUP_FILE_ANNOUNCE, TYPE_GROUP_HISTORY))
+                                 TYPE_GROUP_CLOSE, TYPE_GROUP_FILE_ANNOUNCE, TYPE_GROUP_HISTORY,
+                                 TYPE_GROUP_LINK, TYPE_GROUP_LINK_ACCEPT))
 
 
 def build_hello_message(peer_id: str, name: str, tcp_port: int,
@@ -115,9 +119,7 @@ def validate_tcp_message(message: dict) -> dict:
         return message
     if message_type in FILE_ANNOUNCEMENT_TYPES:
         return validate_file_announcement(message)
-    if message_type in (TYPE_GROUP_INVITE, TYPE_GROUP_JOIN,
-                        TYPE_GROUP_DECLINE, TYPE_GROUP_MEMBERS,
-                        TYPE_GROUP_CHAT, TYPE_GROUP_LEAVE, TYPE_GROUP_CLOSE, TYPE_GROUP_HISTORY):
+    if isinstance(message_type, str) and message_type in GROUP_MESSAGE_TYPES:
         return validate_group_message(message)
     if message_type not in (TYPE_CHAT_OPEN, TYPE_CHAT_ACCEPT,
                             TYPE_CHAT_REJECT, TYPE_CHAT_CLOSE):
@@ -129,6 +131,10 @@ def validate_tcp_message(message: dict) -> dict:
     return message
 
 
+def _valid_membership_id(value) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) is not None
+
+
 def validate_group_message(message: dict) -> dict:
     """Cả hai: kiểm tra dữ liệu điều khiển và tin nhắn phòng nhóm."""
     if not isinstance(message, dict):
@@ -136,24 +142,30 @@ def validate_group_message(message: dict) -> dict:
     message_type = message.get("type")
     if message_type == TYPE_GROUP_FILE_ANNOUNCE:
         return validate_file_announcement(message)
-    if message_type not in (TYPE_GROUP_INVITE, TYPE_GROUP_JOIN,
-                            TYPE_GROUP_DECLINE, TYPE_GROUP_MEMBERS,
-                            TYPE_GROUP_CHAT, TYPE_GROUP_LEAVE, TYPE_GROUP_CLOSE, TYPE_GROUP_HISTORY):
+    if not isinstance(message_type, str) or message_type not in GROUP_MESSAGE_TYPES:
         raise ValueError("Loại thông điệp nhóm không hợp lệ")
     if not isinstance(message.get("group_id"), str) or not message["group_id"]:
         raise ValueError("group_id phải là chuỗi không rỗng")
     identity_key = "sender_id" if message_type == TYPE_GROUP_CHAT else "peer_id"
     if not isinstance(message.get(identity_key), str) or not message[identity_key]:
         raise ValueError(f"{identity_key} phải là chuỗi không rỗng")
+    if message_type in (TYPE_GROUP_INVITE, TYPE_GROUP_JOIN, TYPE_GROUP_LINK, TYPE_GROUP_LINK_ACCEPT):
+        if type(message.get("mesh_version")) is not int or message["mesh_version"] != GROUP_MESH_VERSION:
+            raise ValueError("Phiên bản giao thức nhóm không tương thích")
+        if not _valid_membership_id(message.get("membership_id")):
+            raise ValueError("Định danh lượt tham gia nhóm không hợp lệ")
     if message_type == TYPE_GROUP_INVITE:
         if not isinstance(message.get("group_name"), str) or not message["group_name"].strip():
             raise ValueError("GROUP_INVITE cần group_name")
+        if not isinstance(message.get("creator_id"), str) or not message["creator_id"]:
+            raise ValueError("GROUP_INVITE cần creator_id")
     elif message_type == TYPE_GROUP_MEMBERS:
-        members = message.get("members")
-        if (not isinstance(members, list)
-                or any(not isinstance(peer_id, str) or not peer_id for peer_id in members)
-                or len(members) != len(set(members))):
-            raise ValueError("GROUP_MEMBERS cần danh sách peer_id duy nhất")
+        roster, retired = message.get("roster"), message.get("retired")
+        if (not isinstance(roster, dict) or
+                any(not _valid_membership_id(key) or not isinstance(peer, str) or not peer
+                    for key, peer in roster.items()) or
+                not isinstance(retired, list) or any(not _valid_membership_id(key) for key in retired)):
+            raise ValueError("GROUP_MEMBERS có dữ liệu thành viên không hợp lệ")
     elif message_type == TYPE_GROUP_HISTORY:
         if type(message.get("sequence")) is not int or message["sequence"] < 0:
             raise ValueError("GROUP_HISTORY cần sequence không âm")
@@ -206,12 +218,12 @@ def validate_group_history(history: list, group_id: str) -> list[dict]:
     return records
 
 
-def build_group_history_chunks(group_id: str, host_id: str, history: list[dict]):
-    """Host: chia JSON lịch sử thành nhiều frame nhỏ, kể cả khi một tin rất dài."""
+def build_group_history_chunks(group_id: str, peer_id: str, history: list[dict]):
+    """Cả hai: chia JSON lịch sử thành nhiều frame nhỏ, kể cả khi một tin rất dài."""
     data = json.dumps(validate_group_history(history, group_id), ensure_ascii=True,
                       separators=(",", ":"), allow_nan=False)
     for sequence, start in enumerate(range(0, len(data), GROUP_HISTORY_CHUNK_SIZE)):
-        yield build_group_message(TYPE_GROUP_HISTORY, group_id, host_id,
+        yield build_group_message(TYPE_GROUP_HISTORY, group_id, peer_id,
                                   sequence=sequence, data=data[start:start + GROUP_HISTORY_CHUNK_SIZE],
                                   final=start + GROUP_HISTORY_CHUNK_SIZE >= len(data))
 

@@ -23,21 +23,25 @@ class GroupChatTests(unittest.TestCase):
         for app in (self.an, self.binh, self.chi):
             app.stop()
 
-    def _create_group(self) -> str:
-        def connect(ip, port):
-            left, right = socket_pair()
-            member = self.binh if port == self.binh.port else self.chi
-            member._on_connection(right, ("127.0.0.1", self.an.port))
-            return left
+    def _connect_group(self, _ip, port):
+        left, right = socket_pair()
+        left.getpeername = right.getpeername = lambda: ("127.0.0.1", 0)
+        target = next(node for node in (self.an, self.binh, self.chi) if node.port == port)
+        target._on_connection(right, ("127.0.0.1", 0))
+        return left
 
-        with patch("group_chat.connect_to_peer", side_effect=connect):
-            group_id = self.an.create_group("Đồ án", [self.binh.peer_id,
-                                                       self.chi.peer_id])
-        wait_until(lambda: self.binh.group_manager.get_room(group_id) is not None
-                   and self.chi.group_manager.get_room(group_id) is not None)
-        wait_until(lambda: len(self.an.group_manager.get_room(group_id).snapshot()["members"]) == 3
-                   and len(self.binh.group_manager.get_room(group_id).snapshot()["members"]) == 3
-                   and len(self.chi.group_manager.get_room(group_id).snapshot()["members"]) == 3)
+    def _wait_full_mesh(self, group_id, participants):
+        expected = {node.peer_id for node in participants}
+        def connected():
+            rooms = [node.group_manager.get_room(group_id) for node in participants]
+            return all(room and set(room.snapshot()["members"]) == expected
+                       for room in rooms)
+        wait_until(connected, timeout=4)
+
+    def _create_group(self) -> str:
+        with patch("group_chat.connect_to_peer", side_effect=self._connect_group):
+            group_id = self.an.create_group("Đồ án", [self.binh.peer_id, self.chi.peer_id])
+            self._wait_full_mesh(group_id, (self.an, self.binh, self.chi))
         return group_id
 
     def test_three_peers_chat_and_leave(self) -> None:
@@ -68,7 +72,7 @@ class GroupChatTests(unittest.TestCase):
         self.binh.leave_group("đồ án")
         wait_until(lambda: len(self.an.group_manager.get_room(group_id).snapshot()["members"]) == 2
                    and len(self.chi.group_manager.get_room(group_id).snapshot()["members"]) == 2)
-        self.an.leave_group(group_id)
+        self.an.group_manager.close_group(group_id)
         wait_until(lambda: self.chi.group_manager.get_room(group_id) is None)
 
     def test_group_name_must_be_unique(self) -> None:
@@ -130,14 +134,10 @@ class GroupChatTests(unittest.TestCase):
                          "Tin riêng")
 
     def _invite_chi(self, group_id):
-        def connect(_ip, _port):
-            left, right = socket_pair()
-            self.chi._on_connection(right, ("127.0.0.1", self.an.port))
-            return left
-        with patch("group_chat.connect_to_peer", side_effect=connect):
+        with patch("group_chat.connect_to_peer", side_effect=self._connect_group):
             self.an.group_manager.invite_peers(group_id, [self.chi.peer_id])
-            wait_until(lambda: self.chi.group_manager.get_room(group_id) is not None
-                       and self.chi.group_manager.get_room(group_id).history_synced)
+            self._wait_full_mesh(group_id, (self.an, self.binh, self.chi))
+            wait_until(lambda: self.chi.group_manager.get_room(group_id).history_synced)
             wait_until(lambda: self.chi.peer_id not in self.an.group_manager.get_room(group_id).pending_invites)
 
     @staticmethod
@@ -165,12 +165,7 @@ class GroupChatTests(unittest.TestCase):
         self.assertEqual(len(self.chi.get_group_history(group_id)[1]), 2)
 
     def _create_partial_group(self):
-        def connect(_ip, port):
-            left, right = socket_pair()
-            target = self.binh if port == self.binh.port else self.chi
-            target._on_connection(right, ("127.0.0.1", self.an.port))
-            return left
-        with patch("group_chat.connect_to_peer", side_effect=connect):
+        with patch("group_chat.connect_to_peer", side_effect=self._connect_group):
             return self.an.create_group("Học nhóm", [self.binh.peer_id, self.chi.peer_id])
 
     def test_rejoin_keeps_history_and_catches_up_without_duplicates(self):
@@ -181,7 +176,8 @@ class GroupChatTests(unittest.TestCase):
         self.chi.send_group_chat("Mình ra một lát")
         wait_until(lambda: len(self.an.get_group_history(group_id)[1]) == 2)
         self.chi.leave_group(group_id)
-        wait_until(lambda: self.chi.peer_id not in self.an.group_manager.get_room(group_id).members)
+        wait_until(lambda: self.chi.peer_id not in self.an.group_manager.get_room(group_id).members
+                   and self.chi.peer_id not in self.binh.group_manager.get_room(group_id).members)
         before = self.chi.get_group_history(group_id)[1]
         self.assertEqual(len(before), 2)
         self.an.send_group_chat("Tin trong lúc Chi vắng mặt")
@@ -206,12 +202,7 @@ class GroupChatTests(unittest.TestCase):
                 raise TimeoutError("Chờ tin mới trong lúc đồng bộ")
             original(room, link, history)
 
-        def connect(_ip, _port):
-            left, right = socket_pair()
-            self.chi._on_connection(right, ("127.0.0.1", self.an.port))
-            return left
-
-        with patch("group_chat.connect_to_peer", side_effect=connect), patch.object(
+        with patch("group_chat.connect_to_peer", side_effect=self._connect_group), patch.object(
             self.an.group_manager, "_send_history", side_effect=sync
         ):
             self.an.group_manager.invite_peers(group_id, [self.chi.peer_id])
@@ -222,7 +213,8 @@ class GroupChatTests(unittest.TestCase):
                 wait_until(lambda: self.chi.get_group_unread_count(group_id) == 2)
             finally:
                 release.set()
-            wait_until(lambda: self.chi.group_manager.get_room(group_id).history_synced)
+            wait_until(lambda: any(item["content"] == "Tin lịch sử"
+                                   for item in self.chi.get_group_history(group_id)[1]))
         history = self.chi.get_group_history(group_id)[1]
         self.assertEqual([item["content"] for item in history],
                          ["Tin lịch sử", "Tin trực tiếp 1", "Tin trực tiếp 2"])
@@ -240,6 +232,42 @@ class GroupChatTests(unittest.TestCase):
         self._invite_chi(group_id)
         wait_until(lambda: any(event["event"] == "GROUP_EVENT" and event["action"] == "joined"
                    and event["detail"]["peer_id"] == self.chi.peer_id for event in self._events(self.binh)))
+
+    def test_creator_leaves_and_survivor_can_invite_and_sync_history(self):
+        group_id = self._create_group()
+        self.binh.open_group(group_id)
+        self.chi.open_group(group_id)
+        self.an.leave_group(group_id)
+        self._wait_full_mesh(group_id, (self.binh, self.chi))
+        self.binh.send_group_chat("Tin sau khi người tạo rời")
+        wait_until(lambda: any(row["content"] == "Tin sau khi người tạo rời"
+                               for row in self.chi.get_group_history(group_id)[1]))
+        with patch("group_chat.connect_to_peer", side_effect=self._connect_group):
+            self.binh.group_manager.invite_peers(group_id, [self.an.peer_id])
+            self._wait_full_mesh(group_id, (self.an, self.binh, self.chi))
+            wait_until(lambda: any(row["content"] == "Tin sau khi người tạo rời"
+                                   for row in self.an.get_group_history(group_id)[1]))
+
+    def test_creator_disconnect_keeps_other_links_and_room(self):
+        group_id = self._create_group()
+        self.binh.open_group(group_id)
+        direct = self.binh.group_manager.get_room(group_id).links[self.chi.peer_id]
+        self.an.stop()
+        self._wait_full_mesh(group_id, (self.binh, self.chi))
+        self.assertIs(self.binh.group_manager.get_room(group_id).links[self.chi.peer_id], direct)
+        self.binh.send_group_chat("Tin sau khi người tạo tắt")
+        wait_until(lambda: any(row["content"] == "Tin sau khi người tạo tắt"
+                               for row in self.chi.get_group_history(group_id)[1]))
+
+    def test_reconnects_direct_link_after_temporary_loss(self):
+        group_id = self._create_group()
+        room = self.binh.group_manager.get_room(group_id)
+        old = room.links[self.chi.peer_id]
+        with patch("group_chat.connect_to_peer", side_effect=self._connect_group):
+            old.close()
+            wait_until(lambda: self.chi.peer_id in room.links
+                       and room.links[self.chi.peer_id] is not old, timeout=4)
+            self._wait_full_mesh(group_id, (self.an, self.binh, self.chi))
 
 
 if __name__ == "__main__":

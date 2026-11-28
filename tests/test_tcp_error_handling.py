@@ -172,7 +172,7 @@ class TCPErrorHandlingTests(unittest.TestCase):
                     self.assertEqual(recv_frame(fast_remote)["content"], f"Tin thứ {i}")
                 self.assertTrue(slow.closed.is_set())
                 self.assertFalse(fast.closed.is_set())
-                self.assertNotIn("slow", recv_frame(fast_remote)["members"])
+                self.assertNotIn("slow", room.snapshot()["members"])
             finally:
                 release.set()
                 fast_remote.close()

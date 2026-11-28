@@ -411,6 +411,16 @@ class ChatManager:
         })
         return record
 
+    def get_previews(self) -> dict[str, dict]:
+        """Lấy tin gần nhất để dựng danh sách hội thoại."""
+        with self._lock:
+            previews = {}
+            for peer_id, history in self._histories.items():
+                last_message = next((item for item in reversed(history) if item.get("kind") != "system"), None)
+                if last_message is not None:
+                    previews[peer_id] = dict(last_message)
+            return previews
+
     def get_history(self, conversation_id: str) -> list[dict]:
         """Trả về bản sao danh sách tin nhắn của một hội thoại để UI đọc an toàn."""
         with self._lock:
