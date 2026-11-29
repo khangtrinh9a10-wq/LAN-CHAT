@@ -29,12 +29,12 @@ Máy nhận hiện thông báo chia sẻ, tiến độ và đường dẫn lưu 
 ## Kiểm thử và giới hạn
 
 ```text
-python -B -m unittest -q test_private_chat test_group_chat
+python -B -m unittest -q tests.test_private_chat tests.test_group_chat
 python -B -m unittest discover -s tests -p "test_*.py" -q
 ```
 
 **30/30 unittest đạt**, gồm 21 bài cũ và 9 bài mới. Test TCP thật trên localhost xác nhận ba peer vẫn gửi nhận tin riêng và tin nhóm trong lúc hai lượt tải chạy đồng thời. Các test còn kiểm tra hai file trùng tên, frame sai phạm vi, lỗi gửi TCP, file không còn chia sẻ, dọn file tạm khi thoát và giữ dòng đang nhập khi thông báo tiến độ xuất hiện.
 
-`python -B chat_manager.py` và `python -B integration_day2_demo.py --auto-test` cũng chạy thành công.
+`python -B -m lan_chat.chat.chat_manager` và `python -B -m examples.integration_day2_demo --auto-test` cũng chạy thành công.
 
 Cần chạy thử trên nhiều máy LAN. Máy nhận phải kết nối được đến cổng TCP tải file do hệ điều hành cấp trên máy gửi. Máy gửi cần tiếp tục chạy đến khi tải xong. Phiên bản này chưa có tiếp tục tải dở, xác nhận tải xong trả về người gửi hoặc lưu lịch sử sau khi thoát.

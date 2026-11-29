@@ -3,7 +3,7 @@
 import threading
 import time
 
-from config import PEER_TIMEOUT
+from lan_chat.config import PEER_TIMEOUT
 
 
 class PeerRegistry:

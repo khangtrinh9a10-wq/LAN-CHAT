@@ -126,7 +126,7 @@ Trên một máy có thể mở hai terminal với hai cổng TCP khác nhau. N�
 
 Khi kiểm chứng trên hai máy, cần cho phép chương trình nhận UDP cổng 9999 và TCP cổng đã chọn qua tường lửa. Nên ghi lại gói UDP HELLO và TCP SYN, SYN-ACK, ACK bằng Wireshark để đưa vào báo cáo nộp.
 
-Có thể thử riêng định dạng UDP bằng `python udp_broadcast_demo.py listen` ở một terminal và `python udp_broadcast_demo.py send --name An --tcp-port 5001` ở terminal khác.
+Có thể thử riêng định dạng UDP bằng `python -m examples.udp_broadcast_demo listen` ở một terminal và `python -m examples.udp_broadcast_demo send --name An --tcp-port 5001` ở terminal khác.
 
 ## 7. Kiểm thử đã thực hiện
 

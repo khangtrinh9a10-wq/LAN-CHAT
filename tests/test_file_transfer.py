@@ -20,7 +20,7 @@ import unittest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from file_transfer import (
+from lan_chat.transfer.file_transfer import (
     FileDownloader,
     FileIntegrityError,
     FileNotFoundTransferError,

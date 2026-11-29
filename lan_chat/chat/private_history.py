@@ -5,9 +5,9 @@ import threading
 import time
 import uuid
 
-from protocol import (MAX_PRIVATE_HISTORY_SIZE, TYPE_CHAT_HISTORY, build_private_history_chunks,
+from lan_chat.protocol import (MAX_PRIVATE_HISTORY_SIZE, TYPE_CHAT_HISTORY, build_private_history_chunks,
                       validate_private_history, validate_tcp_message)
-from tcp_transport import SendQueueFull
+from lan_chat.network.tcp_transport import SendQueueFull
 
 HISTORY_WRITE_TIMEOUT = 5.0
 

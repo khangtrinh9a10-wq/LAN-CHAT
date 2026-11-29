@@ -8,7 +8,7 @@ import re
 import socket
 import struct
 
-from config import BUFFER_SIZE, MAX_FRAME_SIZE
+from lan_chat.config import BUFFER_SIZE, MAX_FRAME_SIZE
 
 UX_VERSION = 1
 TYPE_TYPING = "TYPING"

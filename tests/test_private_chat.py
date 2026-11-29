@@ -6,7 +6,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from app import ChatApp
+from lan_chat.app import ChatApp
 
 
 class MemorySocket:
@@ -94,7 +94,7 @@ class PrivateChatTests(unittest.TestCase):
             self.b._on_connection(right, ("127.0.0.1", 5001))
             return left
 
-        with patch("app.connect_to_peer", side_effect=connect):
+        with patch("lan_chat.app.connect_to_peer", side_effect=connect):
             self.a.select_peer(self.b.peer_id)
 
         wait_until(lambda: self.b._active_session is not None)
@@ -118,7 +118,7 @@ class PrivateChatTests(unittest.TestCase):
             self.b._on_connection(right, ("127.0.0.1", 5001))
             return left
 
-        with patch("app.connect_to_peer", side_effect=connect_a):
+        with patch("lan_chat.app.connect_to_peer", side_effect=connect_a):
             self.a.select_peer(self.b.peer_id)
         wait_until(lambda: self.b._active_session is not None)
 
@@ -131,7 +131,7 @@ class PrivateChatTests(unittest.TestCase):
                 self.b._on_connection(fourth, ("127.0.0.1", 5003))
                 return third
 
-            with patch("app.connect_to_peer", side_effect=connect_c):
+            with patch("lan_chat.app.connect_to_peer", side_effect=connect_c):
                 c.select_peer(self.b.peer_id)
             wait_until(lambda: len(self.b.connected_peer_ids()) == 2)
             self.assertEqual(c._active_session.peer_id, self.b.peer_id)
@@ -167,7 +167,7 @@ class PrivateChatTests(unittest.TestCase):
             except Exception as exc:
                 errors.append(exc)
 
-        with patch("app.connect_to_peer", side_effect=connect):
+        with patch("lan_chat.app.connect_to_peer", side_effect=connect):
             first = threading.Thread(target=open_chat, args=(self.a, self.b.peer_id))
             second = threading.Thread(target=open_chat, args=(self.b, self.a.peer_id))
             first.start()

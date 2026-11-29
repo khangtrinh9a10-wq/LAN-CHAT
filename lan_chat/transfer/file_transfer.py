@@ -29,7 +29,7 @@ import time
 from typing import Callable, Optional
 import uuid
 
-from protocol import (TYPE_FILE_ANNOUNCE, TYPE_GROUP_FILE_ANNOUNCE,
+from lan_chat.protocol import (TYPE_FILE_ANNOUNCE, TYPE_GROUP_FILE_ANNOUNCE,
                       build_file_announcement)
 
 # Cấu hình mặc định cho truyền file

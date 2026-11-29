@@ -4,9 +4,9 @@ import argparse
 import socket
 import uuid
 
-from config import BROADCAST_IP, BUFFER_SIZE, DEFAULT_TCP_PORT, UDP_PORT
-from protocol import decode_discovery_hello, encode_discovery_hello
-from network_config import detect_lan_interface
+from lan_chat.config import BROADCAST_IP, BUFFER_SIZE, DEFAULT_TCP_PORT, UDP_PORT
+from lan_chat.protocol import decode_discovery_hello, encode_discovery_hello
+from lan_chat.network.network_config import detect_lan_interface
 
 
 def send_demo_hello(name: str, tcp_port: int,

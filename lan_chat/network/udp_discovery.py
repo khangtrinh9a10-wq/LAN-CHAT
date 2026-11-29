@@ -5,11 +5,11 @@ import threading
 from ipaddress import IPv4Address
 from typing import Callable
 
-from config import (BROADCAST_IP, BUFFER_SIZE, DISCOVERY_INTERVAL,
+from lan_chat.config import (BROADCAST_IP, BUFFER_SIZE, DISCOVERY_INTERVAL,
                     PEER_TIMEOUT, UDP_PORT)
-from peer_registry import PeerRegistry
-from network_config import detect_lan_interface
-from protocol import decode_discovery_hello, encode_discovery_hello
+from lan_chat.network.peer_registry import PeerRegistry
+from lan_chat.network.network_config import detect_lan_interface
+from lan_chat.protocol import decode_discovery_hello, encode_discovery_hello
 
 
 class UDPDiscovery:

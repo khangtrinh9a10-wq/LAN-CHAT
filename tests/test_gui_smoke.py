@@ -16,9 +16,9 @@ if HAS_QT:
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
 
-    from gui import MainWindow, PeerPicker
-    from gui_backend import GuiBackend
-    from gui_theme import apply_theme
+    from lan_chat.ui.gui import MainWindow, PeerPicker
+    from lan_chat.ui.gui_backend import GuiBackend
+    from lan_chat.ui.gui_theme import apply_theme
 
 
 @unittest.skipUnless(HAS_QT, "Cần cài PySide6 để chạy smoke test")
@@ -102,7 +102,7 @@ class DesktopSmokeTests(unittest.TestCase):
         self.run_with_peers(self.run_design_flow)
 
     def run_design_flow(self):
-        from protocol import encode_discovery_hello
+        from lan_chat.protocol import encode_discovery_hello
         from PySide6.QtCore import QSize
         a, b, c = [self.make_peer(name) for name in ("Khang", "Huy", "Lâm")]
         for receiver in (a, b, c):
@@ -190,8 +190,8 @@ class DesktopSmokeTests(unittest.TestCase):
     def run_ux_flow(self):
         from PySide6.QtCore import QMimeData, QPoint, QPointF, QUrl
         from PySide6.QtGui import QDragEnterEvent, QDropEvent, QImage
-        from file_transfer import FileTransferError
-        from protocol import encode_discovery_hello
+        from lan_chat.transfer.file_transfer import FileTransferError
+        from lan_chat.protocol import encode_discovery_hello
 
         a, b, c = [self.make_peer(name) for name in ("An", "Bình", "Chi")]
         an, binh = a.chat.peer_id, b.chat.peer_id
@@ -290,7 +290,7 @@ class DesktopSmokeTests(unittest.TestCase):
         self.run_with_peers(self.run_history_recovery)
 
     def run_history_recovery(self):
-        from protocol import encode_discovery_hello
+        from lan_chat.protocol import encode_discovery_hello
 
         profile = self.root / "profile-b"
         a = self.make_peer("An", profile_dir=self.root / "profile-a")
@@ -334,7 +334,7 @@ class DesktopSmokeTests(unittest.TestCase):
         self.assertEqual(a.selected, ("peer", binh))
 
     def run_restart_flow(self):
-        from protocol import encode_discovery_hello
+        from lan_chat.protocol import encode_discovery_hello
 
         profile = self.root / "profile-b"
         a = self.make_peer("An", profile_dir=self.root / "profile-a")
@@ -410,7 +410,7 @@ class DesktopSmokeTests(unittest.TestCase):
 
         blocked = threading.Event()
         release = threading.Event()
-        from app import connect_to_peer
+        from lan_chat.app import connect_to_peer
 
         def slow_connect(*args):
             blocked.set()
@@ -418,7 +418,7 @@ class DesktopSmokeTests(unittest.TestCase):
                 raise TimeoutError("Test chưa giải phóng kết nối")
             raise ConnectionRefusedError("Kiểm thử lỗi mạng")
 
-        with patch("app.connect_to_peer", side_effect=slow_connect):
+        with patch("lan_chat.app.connect_to_peer", side_effect=slow_connect):
             a.reconnect_button.click()
             try:
                 self.wait(lambda: blocked.is_set() and "Đang kết nối" in a.subtitle.text(),
@@ -429,7 +429,7 @@ class DesktopSmokeTests(unittest.TestCase):
                 release.set()
             self.wait(lambda: "thất bại" in a.banner_text.text() and not a._busy,
                       "Thiếu trạng thái thất bại")
-        with patch("app.connect_to_peer", wraps=connect_to_peer) as connection:
+        with patch("lan_chat.app.connect_to_peer", wraps=connect_to_peer) as connection:
             a.reconnect_button.click()
             self.wait(lambda: binh in a.connected and not a._busy, "TCP mới không kết nối được")
             self.assertEqual(connection.call_args.args, ("127.0.0.1", new.chat.port))
@@ -521,7 +521,7 @@ class DesktopSmokeTests(unittest.TestCase):
 
         private_file = self.root / "private.txt"
         private_file.write_bytes(b"Private file through existing TCP")
-        with patch("gui.QFileDialog.getOpenFileName", return_value=(str(private_file), "")):
+        with patch("lan_chat.ui.gui.QFileDialog.getOpenFileName", return_value=(str(private_file), "")):
             b.pick_button.click()
         self.wait(lambda: any(t["event"] == "FILE_OFFER" for t in a.transfers.values()),
                   "Thiếu thông báo private file")
@@ -630,7 +630,7 @@ class DesktopSmokeTests(unittest.TestCase):
         file = self.root / "Báo cáo thử.txt"
         content = "Dữ liệu file qua TCP\n".encode() * 15000
         file.write_bytes(content)
-        with patch("gui.QFileDialog.getOpenFileName", return_value=(str(file), "")):
+        with patch("lan_chat.ui.gui.QFileDialog.getOpenFileName", return_value=(str(file), "")):
             b.pick_button.click()
         self.wait(lambda: any(t["event"] == "FILE_OFFER" for t in c.transfers.values()),
                   "Thiếu thông báo tệp trực tiếp sau khi người tạo rời")

@@ -86,7 +86,7 @@ Các lệnh kiểm thử tương đương:
 ```powershell
 $env:QT_QPA_PLATFORM = "offscreen"
 python -m unittest discover -s tests -v
-python -m unittest test_private_chat test_group_chat -v
+python -m unittest tests.test_private_chat tests.test_group_chat -v
 ```
 
 ## 6. Giới hạn

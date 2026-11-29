@@ -263,9 +263,9 @@ Kịch bản nhóm: An tạo nhóm Socket với ID của Bình và Chi. Bình m�
 Các lệnh sau đã được chạy lại trên phiên bản hiện tại khi tổng hợp Day 2:
 
 ```text
-python -B -m unittest -q test_private_chat test_group_chat
+python -B -m unittest -q tests.test_private_chat tests.test_group_chat
 python -B -m unittest discover -s tests -p "test_*.py" -q
-python -B chat_manager.py
+python -B -m lan_chat.chat.chat_manager
 ```
 
 | Bộ kiểm thử | Kết quả | Phạm vi |

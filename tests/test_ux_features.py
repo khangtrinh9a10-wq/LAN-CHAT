@@ -6,18 +6,18 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import test_file_chat_integration as integration
-from chat_manager import ChatManager
-from file_transfer import FileDownloader, FileIntegrityError, FileTransferError, FILE_CHUNK_SIZE
-from protocol import (TYPE_GROUP_TYPING, TYPE_READ_RECEIPT,
+import tests.test_file_chat_integration as integration
+from lan_chat.chat.chat_manager import ChatManager
+from lan_chat.transfer.file_transfer import FileDownloader, FileIntegrityError, FileTransferError, FILE_CHUNK_SIZE
+from lan_chat.protocol import (TYPE_GROUP_TYPING, TYPE_READ_RECEIPT,
                       build_activity_message, recv_frame, validate_tcp_message)
-from test_private_chat import wait_until
+from tests.test_private_chat import wait_until
 
 
 class UXProtocolTests(unittest.TestCase):
     def test_failed_read_ack_can_retry_and_successful_ack_is_not_queued_twice(self):
-        from chat_activity import announce_read
-        from tcp_transport import ChatSession, SendQueueFull
+        from lan_chat.chat.chat_activity import announce_read
+        from lan_chat.network.tcp_transport import ChatSession, SendQueueFull
 
         link = ChatSession("b", None, "outgoing")
         link.ux_enabled = True

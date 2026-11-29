@@ -11,8 +11,8 @@ from PySide6.QtCore import QObject, QTimer, QSize, Qt, Signal
 from PySide6.QtGui import QImage, QImageReader
 from pathlib import Path
 
-from app import ChatApp
-from group_chat import GROUP_INVITE_TIMEOUT
+from lan_chat.app import ChatApp
+from lan_chat.chat.group_chat import GROUP_INVITE_TIMEOUT
 
 Conversation = tuple[str, str]
 

@@ -9,14 +9,14 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from app import ChatApp
-from chat_manager import ChatManager
-from config import MAX_FRAME_SIZE
-from private_history import PrivateHistorySync
-from protocol import (TYPE_CHAT_ACCEPT, TYPE_CHAT_HISTORY, TYPE_CHAT_OPEN,
+from lan_chat.app import ChatApp
+from lan_chat.chat.chat_manager import ChatManager
+from lan_chat.config import MAX_FRAME_SIZE
+from lan_chat.chat.private_history import PrivateHistorySync
+from lan_chat.protocol import (TYPE_CHAT_ACCEPT, TYPE_CHAT_HISTORY, TYPE_CHAT_OPEN,
                       build_chat_control, build_private_history_chunks, recv_frame,
                       send_frame, validate_private_history, validate_tcp_message)
-from test_private_chat import wait_until
+from tests.test_private_chat import wait_until
 
 
 def wire_record(msg_id="old-message", sender="a", recipient="b", content="Chào bạn!"):
@@ -52,7 +52,7 @@ class PrivateHistoryProtocolTests(unittest.TestCase):
                        {"error": 5}, {"error": "error", "final": False}):
             with self.subTest(update=update), self.assertRaises(ValueError):
                 validate_tcp_message(dict(frame, **update))
-        with patch("protocol.MAX_PRIVATE_HISTORY_SIZE", 10), self.assertRaises(ValueError):
+        with patch("lan_chat.protocol.MAX_PRIVATE_HISTORY_SIZE", 10), self.assertRaises(ValueError):
             list(build_private_history_chunks("a", "b", "sync", [wire_record()]))
 
 
@@ -94,7 +94,7 @@ class PrivateHistoryMergeTests(unittest.TestCase):
 
     def test_aborted_or_oversized_snapshot_does_not_replace_history(self):
         frame = next(build_private_history_chunks("a", "b", "sync", []))
-        with patch("private_history.MAX_PRIVATE_HISTORY_SIZE", 1), self.assertRaises(ValueError):
+        with patch("lan_chat.chat.private_history.MAX_PRIVATE_HISTORY_SIZE", 1), self.assertRaises(ValueError):
             self.sync.receive(frame)
         self.assertEqual(self.manager.get_history("a"), [])
         self.sync.receive(dict(frame, error="Lỗi đọc lịch sử"))
@@ -137,7 +137,7 @@ class PrivateHistoryIntegrationTests(unittest.TestCase):
         def connection(*args):
             self.b._on_connection(right, ("127.0.0.1", 5001))
             return left
-        with patch("app.connect_to_peer", side_effect=connection):
+        with patch("lan_chat.app.connect_to_peer", side_effect=connection):
             self.a.select_peer(self.b.peer_id)
 
     def text(self, app, peer_id):
@@ -194,7 +194,7 @@ class PrivateHistoryIntegrationTests(unittest.TestCase):
                 if not release.wait(3):
                     raise TimeoutError("Test chưa giải phóng đồng bộ")
             return original(sync, frame)
-        with patch("tcp_transport.TX_QUEUE_LIMIT", 2), patch.object(PrivateHistorySync, "_write", slow):
+        with patch("lan_chat.network.tcp_transport.TX_QUEUE_LIMIT", 2), patch.object(PrivateHistorySync, "_write", slow):
             try:
                 self.connect()
                 self.assertTrue(entered.wait(2))

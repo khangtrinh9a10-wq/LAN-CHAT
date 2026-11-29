@@ -8,8 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from app import ChatApp
-from chat_manager import ChatManager
+from lan_chat.app import ChatApp
+from lan_chat.chat.chat_manager import ChatManager
 
 
 class SQLiteHistoryTests(unittest.TestCase):
@@ -103,7 +103,7 @@ class SQLiteHistoryTests(unittest.TestCase):
         profile = Path(self.directory.name) / "profile"
 
         def start(app):
-            with patch("app.create_tcp_listener"), patch.object(app.discovery, "start"), \
+            with patch("lan_chat.app.create_tcp_listener"), patch.object(app.discovery, "start"), \
                     patch.object(app, "_start_worker"):
                 app.start()
 

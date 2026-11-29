@@ -179,7 +179,7 @@ Test tích hợp ba peer xác nhận chat riêng và chat nhóm vẫn hoạt đ�
 Các lệnh kiểm thử đã chạy lại khi lập báo cáo.
 
 ```text
-python -B -m unittest -q test_private_chat test_group_chat
+python -B -m unittest -q tests.test_private_chat tests.test_group_chat
 python -B -m unittest discover -s tests -p "test_*.py" -q
 ```
 

@@ -17,8 +17,8 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from chat_manager import ChatManager
-from protocol import validate_chat_message
+from lan_chat.chat.chat_manager import ChatManager
+from lan_chat.protocol import validate_chat_message
 
 
 def drain_queue(q: queue.Queue) -> list[dict]:

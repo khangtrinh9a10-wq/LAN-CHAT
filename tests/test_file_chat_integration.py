@@ -9,13 +9,13 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from app import ChatApp, _consume_ui_events, _run_console
-from file_transfer import FILE_CHUNK_SIZE, FileDownloader
-from protocol import (TYPE_CHAT, TYPE_FILE_ANNOUNCE, TYPE_GROUP_CHAT,
+from lan_chat.app import ChatApp, _consume_ui_events, _run_console
+from lan_chat.transfer.file_transfer import FILE_CHUNK_SIZE, FileDownloader
+from lan_chat.protocol import (TYPE_CHAT, TYPE_FILE_ANNOUNCE, TYPE_GROUP_CHAT,
                       TYPE_GROUP_FILE_ANNOUNCE, build_file_announcement,
                       send_frame, validate_tcp_message)
-from tcp_transport import create_tcp_listener
-from test_private_chat import wait_until
+from lan_chat.network.tcp_transport import create_tcp_listener
+from tests.test_private_chat import wait_until
 
 
 def metadata(sender_id, port=5001, group_id=None):
@@ -46,7 +46,7 @@ class FileProtocolTests(unittest.TestCase):
                 validate_tcp_message(candidate)
 
     def test_cli_routes_paths_with_spaces_and_windows_separators(self):
-        with patch("app.ChatApp") as chat_app:
+        with patch("lan_chat.app.ChatApp") as chat_app:
             app = chat_app.return_value
             lines = iter(['/sendfile "C:\\My Files\\a.txt"',
                           '/group sendfile C:\\My Files\\b.txt', "/quit"])
@@ -57,7 +57,7 @@ class FileProtocolTests(unittest.TestCase):
             self.assertTrue(calls[1].kwargs["group"])
 
     def test_cli_lists_and_downloads_only_on_request(self):
-        with patch("app.ChatApp") as chat_app:
+        with patch("lan_chat.app.ChatApp") as chat_app:
             app = chat_app.return_value
             app.get_file_offers.return_value = [{"metadata": metadata("sender"), "source": "Peer"}]
             lines = iter(["/files", "/download", "/download sender sample extra",
@@ -122,7 +122,7 @@ class FileChatIntegrationTests(unittest.TestCase):
         for node in self.nodes:
             self.addCleanup(node.stop)
             with patch.object(node.discovery, "start"), patch(
-                "app.create_tcp_listener", side_effect=lambda _: create_tcp_listener(0, "127.0.0.1")
+                "lan_chat.app.create_tcp_listener", side_effect=lambda _: create_tcp_listener(0, "127.0.0.1")
             ):
                 node.start()
         for node in self.nodes:
@@ -154,7 +154,7 @@ class FileChatIntegrationTests(unittest.TestCase):
         return str(path)
 
     def test_private_and_group_refresh_endpoint_without_duplicate_history(self):
-        from protocol import build_chat_message
+        from lan_chat.protocol import build_chat_message
         self.a.select_peer(self.b.peer_id)
         group = self.a.create_group("Refresh", [self.b.peer_id, self.c.peer_id])
         wait_until(lambda: all(room and len(room.snapshot()["members"]) == 3

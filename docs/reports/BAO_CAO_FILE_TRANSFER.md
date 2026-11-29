@@ -36,7 +36,7 @@ flowchart TD
 
 ## 2. Cấu trúc Module `file_transfer.py`
 
-Huy đã xây dựng hoàn chỉnh và đóng gói toàn bộ logic mạng vào file [file_transfer.py](file:///c:/Study/LAN-CHAT-APPLICATION/file_transfer.py) mà **hoàn toàn không sửa đổi bất kỳ file nào của Khang** (`config.py`, `protocol.py`, `tcp_transport.py`, `group_chat.py` vẫn giữ nguyên 100%).
+Huy đã xây dựng hoàn chỉnh và đóng gói toàn bộ logic mạng vào file [file_transfer.py](../../lan_chat/transfer/file_transfer.py) mà **hoàn toàn không sửa đổi bất kỳ file nào của Khang** (`config.py`, `protocol.py`, `tcp_transport.py`, `group_chat.py` vẫn giữ nguyên 100%).
 
 ### Các thành phần chính trong `file_transfer.py`:
 
@@ -59,7 +59,7 @@ Huy đã thiết kế `FileTransferManager` làm điểm chạm duy nhất (Faca
 ### 3.1. Khởi tạo `FileTransferManager` trong `ChatApp` (hoặc Controller)
 
 ```python
-from file_transfer import FileTransferManager
+from lan_chat.transfer.file_transfer import FileTransferManager
 
 class ChatApp:
     def __init__(self, name, port, broadcast_ip):
@@ -133,7 +133,7 @@ if message.get("type") in ("GROUP_FILE_ANNOUNCE", "FILE_ANNOUNCE") or "file_meta
 
 ## 4. Kết quả kiểm thử tự động (Test Suite)
 
-Module đã đi kèm bộ kiểm thử toàn diện tại [tests/test_file_transfer.py](file:///c:/Study/LAN-CHAT-APPLICATION/tests/test_file_transfer.py) với **6/6 test cases đạt 100% Passed**:
+Module đã đi kèm bộ kiểm thử toàn diện tại [tests/test_file_transfer.py](../../tests/test_file_transfer.py) với **6/6 test cases đạt 100% Passed**:
 
 1. `test_sha256_calculation_and_format`: Đảm bảo hàm băm stream khớp chính xác tuyệt đối với `hashlib`.
 2. `test_unique_filepath_avoids_overwrite`: Đảm bảo cơ chế tự đổi tên `(1)`, `(2)` khi trùng tên file tải về.

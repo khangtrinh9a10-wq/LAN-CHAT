@@ -11,8 +11,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from app import ChatApp
-from test_private_chat import MemorySocket, socket_pair, wait_until
+from lan_chat.app import ChatApp
+from tests.test_private_chat import MemorySocket, socket_pair, wait_until
 
 
 class MultiPeerSwitchingTests(unittest.TestCase):
@@ -46,7 +46,7 @@ class MultiPeerSwitchingTests(unittest.TestCase):
                 return a_l_left
             raise ValueError(f"Port lạ: {port}")
 
-        with patch("app.connect_to_peer", side_effect=mock_connect):
+        with patch("lan_chat.app.connect_to_peer", side_effect=mock_connect):
             # Bước 1: Alice kết nối tới Khang
             self.alice.select_peer(self.khang.peer_id)
             wait_until(lambda: self.khang._active_session is not None)
@@ -116,7 +116,7 @@ class MultiPeerSwitchingTests(unittest.TestCase):
                 return a_l_left
             raise ValueError(f"Port lạ: {port}")
 
-        with patch("app.connect_to_peer", side_effect=mock_connect):
+        with patch("lan_chat.app.connect_to_peer", side_effect=mock_connect):
             self.alice.select_peer(self.khang.peer_id)
             self.assertEqual(self.alice._active_session.peer_id, self.khang.peer_id)
 
@@ -128,8 +128,8 @@ class MultiPeerSwitchingTests(unittest.TestCase):
 
     def test_parallel_incoming_sessions_keep_the_view_and_unread_separate(self):
         """Hai peer bắt tay cùng lúc; chỉ hội thoại đang xem được đánh dấu đã đọc."""
-        from protocol import TYPE_CHAT_ACCEPT
-        from tcp_transport import send_message
+        from lan_chat.protocol import TYPE_CHAT_ACCEPT
+        from lan_chat.network.tcp_transport import send_message
 
         self.alice.focus_private(self.khang.peer_id)
         accepts = threading.Barrier(2)
@@ -151,7 +151,7 @@ class MultiPeerSwitchingTests(unittest.TestCase):
             except Exception as exc:
                 errors.append(exc)
 
-        with patch("app.connect_to_peer", side_effect=connect), patch("app.send_message", side_effect=send):
+        with patch("lan_chat.app.connect_to_peer", side_effect=connect), patch("lan_chat.app.send_message", side_effect=send):
             workers = [threading.Thread(target=open_chat, args=(peer,)) for peer in (self.khang, self.lam)]
             for worker in workers:
                 worker.start()
@@ -191,7 +191,7 @@ class MultiPeerSwitchingTests(unittest.TestCase):
             except Exception as exc:
                 errors.append(exc)
 
-        with patch("app.connect_to_peer", side_effect=connect):
+        with patch("lan_chat.app.connect_to_peer", side_effect=connect):
             worker = threading.Thread(target=outgoing)
             worker.start()
             try:

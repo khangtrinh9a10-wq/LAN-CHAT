@@ -8,10 +8,10 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from app import ChatApp
-from group_chat import GroupLink, GroupRoom
-from protocol import TYPE_TCP_PING, TYPE_TCP_PONG, recv_frame, send_frame
-from test_private_chat import socket_pair, wait_until
+from lan_chat.app import ChatApp
+from lan_chat.chat.group_chat import GroupLink, GroupRoom
+from lan_chat.protocol import TYPE_TCP_PING, TYPE_TCP_PONG, recv_frame, send_frame
+from tests.test_private_chat import socket_pair, wait_until
 
 
 class TCPErrorHandlingTests(unittest.TestCase):
@@ -29,7 +29,7 @@ class TCPErrorHandlingTests(unittest.TestCase):
             self.b._on_connection(right, ("127.0.0.1", 5001))
             return left
 
-        with patch("app.connect_to_peer", side_effect=connect):
+        with patch("lan_chat.app.connect_to_peer", side_effect=connect):
             self.a.select_peer(self.b.peer_id)
         wait_until(lambda: self.b._sessions[self.a.peer_id].heartbeat is not None)
         return self.a._sessions[self.b.peer_id]
@@ -98,7 +98,7 @@ class TCPErrorHandlingTests(unittest.TestCase):
     def test_udp_offline_cleans_up_when_tcp_ignores_ping(self):
         session = self.connect_private()
         remote = self.b._sessions[self.a.peer_id].heartbeat
-        with patch("tcp_transport.TCP_HEARTBEAT_TIMEOUT", 0.15), patch.object(
+        with patch("lan_chat.network.tcp_transport.TCP_HEARTBEAT_TIMEOUT", 0.15), patch.object(
             remote, "handle", side_effect=lambda message: message["type"] == TYPE_TCP_PING
         ):
             self.udp_offline()
@@ -109,8 +109,8 @@ class TCPErrorHandlingTests(unittest.TestCase):
                       self.a.chat_manager.get_history(self.b.peer_id)[-1]["content"])
 
     def test_periodic_heartbeat_detects_silence_without_udp_event(self):
-        with patch("tcp_transport.TCP_HEARTBEAT_INTERVAL", 0.2), patch(
-            "tcp_transport.TCP_HEARTBEAT_TIMEOUT", 0.12
+        with patch("lan_chat.network.tcp_transport.TCP_HEARTBEAT_INTERVAL", 0.2), patch(
+            "lan_chat.network.tcp_transport.TCP_HEARTBEAT_TIMEOUT", 0.12
         ):
             session = self.connect_private()
             remote = self.b._sessions[self.a.peer_id].heartbeat
@@ -157,7 +157,7 @@ class TCPErrorHandlingTests(unittest.TestCase):
             release.wait(3)
             raise ConnectionResetError("slow link closed")
 
-        with patch("tcp_transport.TX_QUEUE_LIMIT", 2), patch.object(
+        with patch("lan_chat.network.tcp_transport.TX_QUEUE_LIMIT", 2), patch.object(
             slow, "send", side_effect=slow_send
         ):
             for link in (slow, fast):
@@ -195,7 +195,7 @@ class TCPErrorHandlingTests(unittest.TestCase):
         send_frame(remote, {"type": TYPE_TCP_PONG, "token": ping["token"]})
         wait_until(lambda: link.heartbeat._pending is None)
         self.assertFalse(link.closed.is_set())
-        with patch("tcp_transport.TCP_HEARTBEAT_TIMEOUT", 0.15):
+        with patch("lan_chat.network.tcp_transport.TCP_HEARTBEAT_TIMEOUT", 0.15):
             manager.probe_peer(link.peer_id)
             self.assertEqual(recv_frame(remote)["type"], TYPE_TCP_PING)
             wait_until(link.closed.is_set)

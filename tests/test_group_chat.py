@@ -4,8 +4,8 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from app import ChatApp
-from test_private_chat import socket_pair, wait_until
+from lan_chat.app import ChatApp
+from tests.test_private_chat import socket_pair, wait_until
 
 
 class GroupChatTests(unittest.TestCase):
@@ -39,7 +39,7 @@ class GroupChatTests(unittest.TestCase):
         wait_until(connected, timeout=4)
 
     def _create_group(self) -> str:
-        with patch("group_chat.connect_to_peer", side_effect=self._connect_group):
+        with patch("lan_chat.chat.group_chat.connect_to_peer", side_effect=self._connect_group):
             group_id = self.an.create_group("Đồ án", [self.binh.peer_id, self.chi.peer_id])
             self._wait_full_mesh(group_id, (self.an, self.binh, self.chi))
         return group_id
@@ -117,7 +117,7 @@ class GroupChatTests(unittest.TestCase):
         def connect_private(ip, port):
             self.binh._on_connection(right, ("127.0.0.1", self.an.port))
             return left
-        with patch("app.connect_to_peer", side_effect=connect_private):
+        with patch("lan_chat.app.connect_to_peer", side_effect=connect_private):
             self.an.select_peer(self.binh.peer_id)
         private_session = self.an._sessions[self.binh.peer_id]
         group_id = self._create_group()
@@ -134,7 +134,7 @@ class GroupChatTests(unittest.TestCase):
                          "Tin riêng")
 
     def _invite_chi(self, group_id):
-        with patch("group_chat.connect_to_peer", side_effect=self._connect_group):
+        with patch("lan_chat.chat.group_chat.connect_to_peer", side_effect=self._connect_group):
             self.an.group_manager.invite_peers(group_id, [self.chi.peer_id])
             self._wait_full_mesh(group_id, (self.an, self.binh, self.chi))
             wait_until(lambda: self.chi.group_manager.get_room(group_id).history_synced)
@@ -146,7 +146,7 @@ class GroupChatTests(unittest.TestCase):
             return list(app.ui_queue.queue)
 
     def test_late_join_receives_old_text_and_file_history_without_unread_or_download(self):
-        from protocol import build_file_announcement
+        from lan_chat.protocol import build_file_announcement
         self.chi.group_manager.invite_decision = lambda _: "declined"
         group_id = self._create_partial_group()
         self.chi.group_manager.invite_decision = None
@@ -166,7 +166,7 @@ class GroupChatTests(unittest.TestCase):
         self.assertEqual(len(self.chi.get_group_history(group_id)[1]), 2)
 
     def _create_partial_group(self):
-        with patch("group_chat.connect_to_peer", side_effect=self._connect_group):
+        with patch("lan_chat.chat.group_chat.connect_to_peer", side_effect=self._connect_group):
             return self.an.create_group("Học nhóm", [self.binh.peer_id, self.chi.peer_id])
 
     def test_rejoin_keeps_history_and_catches_up_without_duplicates(self):
@@ -203,7 +203,7 @@ class GroupChatTests(unittest.TestCase):
                 raise TimeoutError("Chờ tin mới trong lúc đồng bộ")
             original(room, link, history)
 
-        with patch("group_chat.connect_to_peer", side_effect=self._connect_group), patch.object(
+        with patch("lan_chat.chat.group_chat.connect_to_peer", side_effect=self._connect_group), patch.object(
             self.an.group_manager, "_send_history", side_effect=sync
         ):
             self.an.group_manager.invite_peers(group_id, [self.chi.peer_id])
@@ -243,7 +243,7 @@ class GroupChatTests(unittest.TestCase):
         self.binh.send_group_chat("Tin sau khi người tạo rời")
         wait_until(lambda: any(row["content"] == "Tin sau khi người tạo rời"
                                for row in self.chi.get_group_history(group_id)[1]))
-        with patch("group_chat.connect_to_peer", side_effect=self._connect_group):
+        with patch("lan_chat.chat.group_chat.connect_to_peer", side_effect=self._connect_group):
             self.binh.group_manager.invite_peers(group_id, [self.an.peer_id])
             self._wait_full_mesh(group_id, (self.an, self.binh, self.chi))
             wait_until(lambda: any(row["content"] == "Tin sau khi người tạo rời"
@@ -264,7 +264,7 @@ class GroupChatTests(unittest.TestCase):
         group_id = self._create_group()
         room = self.binh.group_manager.get_room(group_id)
         old = room.links[self.chi.peer_id]
-        with patch("group_chat.connect_to_peer", side_effect=self._connect_group):
+        with patch("lan_chat.chat.group_chat.connect_to_peer", side_effect=self._connect_group):
             old.close()
             wait_until(lambda: self.chi.peer_id in room.links
                        and room.links[self.chi.peer_id] is not old, timeout=4)

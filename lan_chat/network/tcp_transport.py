@@ -10,8 +10,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Callable
 
-from config import DEFAULT_TCP_PORT, TCP_BIND_IP
-from protocol import (TYPE_CHAT, TYPE_CHAT_CLOSE, TYPE_CHAT_HISTORY, TYPE_TYPING, TYPE_READ_RECEIPT, TYPE_FILE_ANNOUNCE, TYPE_GROUP_CHAT,
+from lan_chat.config import DEFAULT_TCP_PORT, TCP_BIND_IP
+from lan_chat.protocol import (TYPE_CHAT, TYPE_CHAT_CLOSE, TYPE_CHAT_HISTORY, TYPE_TYPING, TYPE_READ_RECEIPT, TYPE_FILE_ANNOUNCE, TYPE_GROUP_CHAT,
                       TYPE_GROUP_FILE_ANNOUNCE, TYPE_TCP_PING, TYPE_TCP_PONG, recv_frame, send_frame,
                       validate_tcp_message)
 

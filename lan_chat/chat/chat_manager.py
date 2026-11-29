@@ -7,8 +7,8 @@ import time
 from typing import Any, Callable
 import uuid
 
-from history_store import HistoryStore
-from protocol import describe_file, validate_chat_message, validate_private_history
+from lan_chat.storage.history_store import HistoryStore
+from lan_chat.protocol import describe_file, validate_chat_message, validate_private_history
 
 
 class ChatManager:

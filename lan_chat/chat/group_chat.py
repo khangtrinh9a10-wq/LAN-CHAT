@@ -8,14 +8,14 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Callable
 
-from chat_activity import announce_read
-from peer_registry import PeerRegistry
-from protocol import (UX_VERSION, TYPE_GROUP_TYPING, TYPE_GROUP_READ_RECEIPT, build_activity_message, GROUP_MESSAGE_TYPES, GROUP_MESH_VERSION, TYPE_GROUP_LINK, TYPE_GROUP_LINK_ACCEPT, TYPE_GROUP_CHAT, TYPE_GROUP_CLOSE, TYPE_GROUP_DECLINE,
+from lan_chat.chat.chat_activity import announce_read
+from lan_chat.network.peer_registry import PeerRegistry
+from lan_chat.protocol import (UX_VERSION, TYPE_GROUP_TYPING, TYPE_GROUP_READ_RECEIPT, build_activity_message, GROUP_MESSAGE_TYPES, GROUP_MESH_VERSION, TYPE_GROUP_LINK, TYPE_GROUP_LINK_ACCEPT, TYPE_GROUP_CHAT, TYPE_GROUP_CLOSE, TYPE_GROUP_DECLINE,
                       TYPE_GROUP_INVITE, TYPE_GROUP_JOIN, TYPE_GROUP_LEAVE,
                       TYPE_GROUP_MEMBERS, TYPE_GROUP_FILE_ANNOUNCE, TYPE_GROUP_HISTORY, build_group_message,
                       build_group_history_chunks, validate_group_history,
                       describe_file, recv_frame, validate_file_announcement, validate_tcp_message)
-from tcp_transport import (TCP_CLOSE_GRACE, ChatSession, TCPHeartbeat, TCPWriter,
+from lan_chat.network.tcp_transport import (TCP_CLOSE_GRACE, ChatSession, TCPHeartbeat, TCPWriter,
                            close_connection, connect_to_peer, send_message)
 
 GROUP_HANDSHAKE_TIMEOUT = 5.0

@@ -1,6 +1,6 @@
 """Gửi các xác nhận đã xem có chống lặp trên từng link TCP."""
 
-from protocol import build_activity_message
+from lan_chat.protocol import build_activity_message
 
 
 def announce_read(link, enqueue, self_id, msg_ids, *, group_id=None):

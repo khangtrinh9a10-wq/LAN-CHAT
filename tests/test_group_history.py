@@ -6,12 +6,12 @@ import time
 import unittest
 from unittest.mock import patch
 
-from config import MAX_FRAME_SIZE
-from group_chat import GroupChatManager, GroupLink, GroupRoom
-from peer_registry import PeerRegistry
-from protocol import (TYPE_GROUP_CHAT, TYPE_GROUP_HISTORY, build_group_history_chunks,
+from lan_chat.config import MAX_FRAME_SIZE
+from lan_chat.chat.group_chat import GroupChatManager, GroupLink, GroupRoom
+from lan_chat.network.peer_registry import PeerRegistry
+from lan_chat.protocol import (TYPE_GROUP_CHAT, TYPE_GROUP_HISTORY, build_group_history_chunks,
                       build_group_message, validate_group_history, validate_tcp_message)
-from test_private_chat import wait_until
+from tests.test_private_chat import wait_until
 
 
 class GroupHistoryTests(unittest.TestCase):
@@ -46,8 +46,8 @@ class GroupHistoryTests(unittest.TestCase):
                 validate_tcp_message(frame)
 
     def test_file_metadata_validation_and_legacy_history(self):
-        from protocol import TYPE_GROUP_FILE_ANNOUNCE
-        from test_file_chat_integration import metadata
+        from lan_chat.protocol import TYPE_GROUP_FILE_ANNOUNCE
+        from tests.test_file_chat_integration import metadata
         meta = metadata("host", group_id="room")
         record = {"type": TYPE_GROUP_FILE_ANNOUNCE, "group_id": "room", "sender_id": "host",
                   "transfer_id": meta["transfer_id"], "timestamp": 1, "content": "File",
@@ -62,8 +62,8 @@ class GroupHistoryTests(unittest.TestCase):
                 validate_group_history([dict(record, file_metadata=dict(meta, **{field: value}))], "room")
 
     def test_history_merge_enriches_legacy_without_replacing_live_endpoint(self):
-        from protocol import TYPE_GROUP_FILE_ANNOUNCE
-        from test_file_chat_integration import metadata
+        from lan_chat.protocol import TYPE_GROUP_FILE_ANNOUNCE
+        from tests.test_file_chat_integration import metadata
         manager = GroupChatManager("member", PeerRegistry(), lambda *args: None)
         room = GroupRoom("room", "Group", "host", "member")
         record = {"type": TYPE_GROUP_FILE_ANNOUNCE, "group_id": "room", "sender_id": "host",
@@ -110,7 +110,7 @@ class GroupHistoryTests(unittest.TestCase):
         host._rooms["room"], member._rooms["room"] = host_room, member_room
         host_room.links["member"], member_room.links["host"] = sending, receiving
         history = self.history(100, 25000)
-        with patch("tcp_transport.TX_QUEUE_LIMIT", 2):
+        with patch("lan_chat.network.tcp_transport.TX_QUEUE_LIMIT", 2):
             host._attach_io(host_room, sending)
             member._attach_io(member_room, receiving)
             host._start_receiver(host_room, sending)

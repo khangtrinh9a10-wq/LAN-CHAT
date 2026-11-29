@@ -4,10 +4,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from app import ChatApp
-from group_chat import GroupLink, GroupRoom
-from tcp_transport import ChatSession, TX_QUEUE_LIMIT
-from test_private_chat import socket_pair, wait_until
+from lan_chat.app import ChatApp
+from lan_chat.chat.group_chat import GroupLink, GroupRoom
+from lan_chat.network.tcp_transport import ChatSession, TX_QUEUE_LIMIT
+from tests.test_private_chat import socket_pair, wait_until
 
 
 class ProfileTests(unittest.TestCase):

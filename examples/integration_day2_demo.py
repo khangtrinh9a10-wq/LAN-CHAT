@@ -11,10 +11,10 @@ Cơ chế Full-Duplex & Chống Frame Interleaving:
 
 Kịch bản hỗ trợ:
 1. Chạy 2 cửa sổ terminal trên cùng một máy (hoặc khác máy trong LAN):
-    Terminal 1: python integration_day2_demo.py --name Alice --tcp-port 5001 --bcast 127.255.255.255
-    Terminal 2: python integration_day2_demo.py --name Bob   --tcp-port 5002 --bcast 127.255.255.255
+    Terminal 1: python -m examples.integration_day2_demo --name Alice --tcp-port 5001 --bcast 127.255.255.255
+    Terminal 2: python -m examples.integration_day2_demo --name Bob   --tcp-port 5002 --bcast 127.255.255.255
 2. Chạy tự động kiểm tra tích hợp và chống Frame Interleaving:
-    python integration_day2_demo.py --auto-test
+    python -m examples.integration_day2_demo --auto-test
 """
 
 import argparse
@@ -26,11 +26,11 @@ import time
 from typing import Any
 import uuid
 
-from config import BROADCAST_IP, BUFFER_SIZE, DEFAULT_TCP_PORT, UDP_PORT
-from peer_registry import PeerRegistry
-from protocol import recv_frame, send_frame, validate_chat_message
-from udp_discovery import UDPDiscovery
-from chat_manager import ChatManager
+from lan_chat.config import BROADCAST_IP, BUFFER_SIZE, DEFAULT_TCP_PORT, UDP_PORT
+from lan_chat.network.peer_registry import PeerRegistry
+from lan_chat.protocol import recv_frame, send_frame, validate_chat_message
+from lan_chat.network.udp_discovery import UDPDiscovery
+from lan_chat.chat.chat_manager import ChatManager
 
 
 class PeerConnection:

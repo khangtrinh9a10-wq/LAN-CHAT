@@ -6,15 +6,15 @@ import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
-from network_config import detect_lan_interface
-from peer_registry import PeerRegistry
-from udp_discovery import UDPDiscovery
+from lan_chat.network.network_config import detect_lan_interface
+from lan_chat.network.peer_registry import PeerRegistry
+from lan_chat.network.udp_discovery import UDPDiscovery
 
 
 class BroadcastAutoTests(unittest.TestCase):
     def detect(self, records):
-        with patch("network_config.sys.platform", "win32"), patch(
-            "network_config.subprocess.run", return_value=Mock(stdout=json.dumps(records))
+        with patch("lan_chat.network.network_config.sys.platform", "win32"), patch(
+            "lan_chat.network.network_config.subprocess.run", return_value=Mock(stdout=json.dumps(records))
         ):
             return detect_lan_interface()
 
@@ -41,16 +41,16 @@ class BroadcastAutoTests(unittest.TestCase):
                 self.detect(records)
 
     def test_read_failure_is_actionable(self):
-        with patch("network_config.sys.platform", "win32"), patch(
-            "network_config.subprocess.run", side_effect=subprocess.TimeoutExpired("powershell", 30)
+        with patch("lan_chat.network.network_config.sys.platform", "win32"), patch(
+            "lan_chat.network.network_config.subprocess.run", side_effect=subprocess.TimeoutExpired("powershell", 30)
         ), self.assertRaisesRegex(OSError, "--broadcast"):
             detect_lan_interface()
 
     def test_auto_binds_sender_to_selected_interface_and_refreshes_on_restart(self):
         discovery = UDPDiscovery("a", "A", 5001, PeerRegistry())
-        with patch("udp_discovery.detect_lan_interface", side_effect=[
+        with patch("lan_chat.network.udp_discovery.detect_lan_interface", side_effect=[
             IPv4Interface("10.0.13.15/16"), IPv4Interface("192.168.1.10/24")
-        ]), patch("udp_discovery.socket.socket") as factory, patch("udp_discovery.threading.Thread") as thread:
+        ]), patch("lan_chat.network.udp_discovery.socket.socket") as factory, patch("lan_chat.network.udp_discovery.threading.Thread") as thread:
             thread.return_value.is_alive.return_value = False
             discovery.start()
             discovery._send_single_broadcast()
@@ -63,9 +63,9 @@ class BroadcastAutoTests(unittest.TestCase):
 
     def test_manual_override_skips_detection(self):
         discovery = UDPDiscovery("a", "A", 5001, PeerRegistry(), broadcast_ip="127.0.0.1")
-        with patch("udp_discovery.detect_lan_interface") as detect, patch(
-            "udp_discovery.socket.socket"
-        ) as factory, patch("udp_discovery.threading.Thread"):
+        with patch("lan_chat.network.udp_discovery.detect_lan_interface") as detect, patch(
+            "lan_chat.network.udp_discovery.socket.socket"
+        ) as factory, patch("lan_chat.network.udp_discovery.threading.Thread"):
             discovery.start()
             discovery._send_single_broadcast()
             detect.assert_not_called()
@@ -73,8 +73,8 @@ class BroadcastAutoTests(unittest.TestCase):
             discovery.stop()
 
     def test_auto_failure_does_not_open_listener(self):
-        with patch("udp_discovery.detect_lan_interface", side_effect=OSError("offline")), patch(
-            "udp_discovery.socket.socket"
+        with patch("lan_chat.network.udp_discovery.detect_lan_interface", side_effect=OSError("offline")), patch(
+            "lan_chat.network.udp_discovery.socket.socket"
         ) as factory, self.assertRaises(OSError):
             UDPDiscovery("a", "A", 5001, PeerRegistry()).start()
         factory.assert_not_called()
