@@ -98,6 +98,95 @@ class DesktopSmokeTests(unittest.TestCase):
     def test_typing_read_receipts_drop_preview_and_retry(self):
         self.run_with_peers(self.run_ux_flow)
 
+    def test_purple_layout_filters_composer_and_information_drawer(self):
+        self.run_with_peers(self.run_design_flow)
+
+    def run_design_flow(self):
+        from protocol import encode_discovery_hello
+        from PySide6.QtCore import QSize
+        a, b, c = [self.make_peer(name) for name in ("Khang", "Huy", "Lâm")]
+        for receiver in (a, b, c):
+            for sender in (a, b, c):
+                if receiver is not sender:
+                    receiver.chat.discovery._handle_packet(encode_discovery_hello(
+                        sender.chat.peer_id, sender.chat.name, sender.chat.port), "127.0.0.1")
+        self.wait(lambda: all(len(w.online) == 2 for w in (a, b, c)), "Thiếu peer thiết kế")
+        self.pick(b.peer_list, ("peer", a.chat.peer_id))
+        self.wait(lambda: b.active == ("peer", a.chat.peer_id) and not b._busy, "Chưa kết nối")
+        b.composer.setPlainText("Mình đã kiểm tra kết nối, mọi thứ hoạt động tốt.")
+        b.send_button.click()
+        self.wait(lambda: a.unread.get(b.chat.peer_id) == 1, "Unread chưa cập nhật")
+        self.assertEqual(a.unread_total.text(), "(1)")
+        a.filter_buttons["unread"].click()
+        private = [a.peer_list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(a.peer_list.count())]
+        self.assertIn(("peer", b.chat.peer_id), private)
+        self.assertNotIn(("peer", c.chat.peer_id), private)
+        a.filter_buttons["all"].click()
+        self.room_picker(a, True)
+        self.wait(lambda: a.active and a.active[0] == "group" and not a._busy, "Chưa tạo nhóm thiết kế")
+        group = a.active
+        self.wait(lambda: all(group[1] in w.rooms for w in (b, c)), "Thiếu thành viên")
+        self.pick(b.group_list, group)
+        self.wait(lambda: b.active == group and not b._busy, "Chưa mở nhóm")
+        for text in ("Mình vừa cập nhật giao diện mới.",
+                     "Tông tím này dễ nhìn. Các kết nối vẫn hoạt động bình thường."):
+            b.composer.setPlainText(text)
+            b.send_button.click()
+            self.wait(lambda text=text: any(m.get("content") == text for m in a._rendered), "Thiếu tin nhóm")
+        a.composer.setPlainText("Mình sẽ gửi bản báo cáo vào nhóm nhé.")
+        a.send_button.click()
+        self.wait(lambda: any(m.get("is_me") or m.get("is_self") or m.get("sender_id") == a.chat.peer_id
+                             for m in a._rendered), "Thiếu tin gửi")
+        file = self.root / "Bao_cao_LAN_Chat.pdf"
+        file.write_bytes(b"LAN CHAT transfer test")
+        b.backend.submit("Chia sẻ tệp", b.chat.share_file, str(file), conversation=group)
+        self.wait(lambda: any(e["event"] == "FILE_OFFER" and key in a._file_cards
+                              for key, e in a.transfers.items()), "Thiếu file card")
+        a.composer.setPlainText("Nháp được giữ khi thay đổi kích thước")
+        draft = a.composer.toPlainText()
+        a.composer.setPlainText("\n".join(["Dòng nhập"] * 5))
+        self.qt.processEvents()
+        self.assertGreater(a.composer.height(), 48)
+        self.assertLessEqual(a.composer.height(), 136)
+        a.composer.setPlainText(draft)
+        a.filter_buttons["groups"].click()
+        self.assertFalse(a.peer_list.isVisible())
+        a.filter_buttons["all"].click()
+        a.search.setText("không có hội thoại")
+        self.assertFalse(any(a.peer_list.item(i).data(Qt.ItemDataRole.UserRole)
+                             for i in range(a.peer_list.count())))
+        a.search.clear()
+        a.toast.hide()
+        a.banner.hide()
+        capture = os.environ.get("LAN_CHAT_DESIGN_CAPTURE_DIR")
+        for width in (1280, 1024, 820, 680):
+            a.resize(width, 800 if width == 1280 else 600)
+            QTest.qWait(80)
+            self.qt.processEvents()
+            self.assertLessEqual(a.width(), width)
+            self.assertGreater(a.timeline.width(), 250)
+            self.assertEqual(a.composer.toPlainText(), draft)
+            if capture:
+                a.timeline.verticalScrollBar().setValue(a.timeline.verticalScrollBar().maximum())
+                self.qt.processEvents()
+                folder = Path(capture)
+                folder.mkdir(parents=True, exist_ok=True)
+                a.grab().save(str(folder / f"lan-chat-{width}.png"))
+        width = a.width()
+        a.info_button.click()
+        self.wait(a.information_dialog.isVisible, "Panel thông tin chưa mở dạng dialog")
+        self.assertEqual(a.width(), width)
+        a.information_dialog.close()
+        self.qt.processEvents()
+        a.resize(1280, 800)
+        a.info_button.click()
+        self.wait(a.information.isVisible, "Không mở lại được panel thông tin")
+        self.assertFalse(a.information_dialog.isVisible())
+        self.assertIs(a.information.parentWidget(), a.splitter)
+        self.assertTrue(all(control.accessibleName() for control in a.nav_buttons.values()))
+        self.assertNotEqual(a.nav_buttons["Messages"].icon().pixmap(QSize(24, 24)).toImage(),
+                            a.nav_buttons["Notifications"].icon().pixmap(QSize(24, 24)).toImage())
+
     def run_ux_flow(self):
         from PySide6.QtCore import QMimeData, QPoint, QPointF, QUrl
         from PySide6.QtGui import QDragEnterEvent, QDropEvent, QImage
@@ -136,8 +225,6 @@ class DesktopSmokeTests(unittest.TestCase):
         self.wait(lambda: binh in a.chat.chat_manager.get_history(binh)[0].get("read_by", []), "Thiếu ACK đã xem")
         self.wait(lambda: any("Đã xem" in widget.text() for widget, _ in a._tx_labels.values()), "GUI chưa hiện đã xem")
 
-        b.auto_download_box.setChecked(False)
-        self.wait(lambda: not b._busy, "Chưa chuyển sang tải thủ công")
         image_path = self.root / "ảnh kéo thả.png"
         image = QImage(80, 50, QImage.Format.Format_RGB32)
         image.fill(Qt.GlobalColor.cyan)
@@ -162,6 +249,14 @@ class DesktopSmokeTests(unittest.TestCase):
             b._transfer_action(key)
             self.wait(lambda: b.transfers[key]["event"] == "FILE_ERROR", "Chưa hiển thị tải lỗi")
         self.assertEqual(b.transfers[key]["card"].action.text(), "Tải lại")
+        original_metadata = dict(b.transfers[key]["metadata"])
+        changed_metadata = dict(original_metadata, sender_port=1)
+        b.chat._offer_file(changed_metadata, "An", 0)
+        self.wait(lambda: b.transfers[key]["metadata"]["sender_port"] == 1, "GUI chưa cập nhật endpoint")
+        self.assertEqual(b.transfers[key]["event"], "FILE_ERROR")
+        self.assertEqual(b.transfers[key]["card"].action.text(), "Tải lại")
+        b.chat._offer_file(original_metadata, "An", 0)
+        self.wait(lambda: b.transfers[key]["metadata"] == original_metadata, "GUI chưa phục hồi endpoint")
         b.transfers[key]["card"].action.click()
         self.wait(lambda: b.transfers[key]["event"] == "FILE_COMPLETE", "Tải lại không thành công")
         self.wait(lambda: any(card.preview.isVisible() for card in b._file_cards.values()), "Chưa xem trước ảnh đã kiểm SHA-256")
@@ -428,13 +523,18 @@ class DesktopSmokeTests(unittest.TestCase):
         private_file.write_bytes(b"Private file through existing TCP")
         with patch("gui.QFileDialog.getOpenFileName", return_value=(str(private_file), "")):
             b.pick_button.click()
+        self.wait(lambda: any(t["event"] == "FILE_OFFER" for t in a.transfers.values()),
+                  "Thiếu thông báo private file")
+        self.assertFalse((self.root / "An" / private_file.name).exists())
+        self.assertEqual(a.chat.file_manager._active_downloads, {})
+        key = next(key for key, entry in a.transfers.items() if entry["event"] == "FILE_OFFER")
+        a.transfer_drawer.show()
+        a.transfers[key]["card"].action.click()
         self.wait(lambda: (self.root / "An" / private_file.name).exists(),
-                  "GUI không tự tải private file giống CLI")
+                  "GUI chưa tải private file sau khi người dùng chọn")
         self.assertEqual((self.root / "An" / private_file.name).read_bytes(), private_file.read_bytes())
         self.wait(lambda: any(t["event"] == "FILE_COMPLETE" for t in a.transfers.values()),
-                  "Thiếu tiến độ tệp private tự tải")
-        for window in self.windows:
-            window.auto_download_box.setChecked(False)
+                  "Thiếu kết quả tải private file thủ công")
 
         # Trước tiên kiểm tra mặc định tự nhận nhóm giống CLI.
         self.room_picker(a, True)
@@ -548,6 +648,19 @@ class DesktopSmokeTests(unittest.TestCase):
         self.wait(lambda: any("Đã tải" in m["display"] for m in c._rendered),
                   "Lịch sử chưa cập nhật trạng thái tệp")
         self.assertEqual(c.chat.get_group_unread_count(group[1]), 0)
+        # An vào lại sau khi tệp đã được chia sẻ.
+        b.backend.submit("Mời lại An", b.chat.group_manager.invite_peers, group[1], [an])
+        self.wait(lambda: bool(a.invites), "An chưa nhận lời mời lại")
+        a._answer_invite(next(iter(a.invites)), True)
+        self.wait(lambda: group[1] in a.rooms and key in a.transfers, "Thiếu file card từ lịch sử nhóm")
+        self.assertEqual(a.transfers[key]["event"], "FILE_OFFER")
+        self.assertEqual(a.chat.get_group_unread_count(group[1]), 0)
+        self.assertFalse((self.root / "An" / file.name).exists())
+        self.pick(a.group_list, group)
+        self.wait(lambda: key in a._file_cards, "Không hiện nút tải file lịch sử trong hội thoại")
+        a._file_cards[key].action.click()
+        self.wait(lambda: a.transfers[key]["event"] == "FILE_COMPLETE", "Không tải được file lịch sử")
+        self.assertEqual(Path(a.transfers[key]["path"]).read_bytes(), content)
         c.transfer_drawer.hide()
         c.resize(820, 560)
         self.qt.processEvents()

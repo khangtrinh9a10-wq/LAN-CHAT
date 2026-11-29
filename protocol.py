@@ -344,10 +344,18 @@ def validate_group_history(history: list, group_id: str) -> list[dict]:
         key = "msg_id" if item["type"] == TYPE_GROUP_CHAT else "transfer_id"
         if not isinstance(item.get(key), str) or not item[key]:
             raise ValueError(f"Lịch sử thiếu {key}")
-        # Không phát lại FILE_ANNOUNCE hoặc tự động tải lại tệp cũ.
-        records.append({"type": item["type"], "group_id": group_id,
-                        "sender_id": item["sender_id"], key: item[key],
-                        "content": item["content"], "timestamp": timestamp})
+        record = {"type": item["type"], "group_id": group_id,
+                  "sender_id": item["sender_id"], key: item[key],
+                  "content": item["content"], "timestamp": timestamp}
+        if item["type"] == TYPE_GROUP_FILE_ANNOUNCE and "file_metadata" in item:
+            metadata = item["file_metadata"]
+            validate_file_announcement({"type": TYPE_GROUP_FILE_ANNOUNCE,
+                                        "group_id": group_id, "sender_id": item["sender_id"],
+                                        "file_metadata": metadata})
+            if metadata["transfer_id"] != item["transfer_id"]:
+                raise ValueError("Metadata không khớp ID tệp trong lịch sử")
+            record["file_metadata"] = dict(metadata)
+        records.append(record)
     return records
 
 

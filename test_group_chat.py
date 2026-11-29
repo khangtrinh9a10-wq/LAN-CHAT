@@ -150,8 +150,6 @@ class GroupChatTests(unittest.TestCase):
         self.chi.group_manager.invite_decision = lambda _: "declined"
         group_id = self._create_partial_group()
         self.chi.group_manager.invite_decision = None
-        for app in (self.binh, self.chi):
-            app.set_auto_download_files(False)
         self.an.send_group_chat("Mình bàn bài trước nhé")
         message = build_file_announcement({"transfer_id": "old-file", "sender_id": self.an.peer_id,
                     "group_id": group_id, "file_name": "de-bai.txt", "file_size": 12,
@@ -160,8 +158,11 @@ class GroupChatTests(unittest.TestCase):
         self._invite_chi(group_id)
         self.assertEqual(self.chi.get_group_history(group_id)[1], self.an.get_group_history(group_id)[1])
         self.assertEqual(self.chi.get_group_unread_count(group_id), 0)
-        self.assertFalse(any(event["event"] in ("FILE_OFFER", "FILE_RECEIVED")
-                             for event in self._events(self.chi)))
+        offers = [event for event in self._events(self.chi) if event["event"] == "FILE_OFFER"]
+        self.assertEqual(len(offers), 1)
+        self.assertTrue(offers[0]["silent"])
+        self.assertNotIn("text", offers[0])
+        self.assertFalse(any(event["event"] == "FILE_RECEIVED" for event in self._events(self.chi)))
         self.assertEqual(len(self.chi.get_group_history(group_id)[1]), 2)
 
     def _create_partial_group(self):

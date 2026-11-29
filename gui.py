@@ -7,9 +7,9 @@ from time import monotonic, time
 from pathlib import Path
 import sys
 
-from PySide6.QtCore import QSize, Qt, QTimer, QUrl, QPoint, Signal
-from PySide6.QtGui import QDesktopServices, QPixmap, QIcon, QPainter, QPen, QColor
-from PySide6.QtWidgets import (QStyle, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+from PySide6.QtCore import QSize, Qt, QTimer, QUrl, QPoint, QPointF, Signal
+from PySide6.QtGui import QDesktopServices, QPixmap, QIcon, QPainter, QPen, QColor, QPainterPath, QPolygonF
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QMainWindow, QMenu, QPlainTextEdit,
                                QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSplitter,
@@ -18,12 +18,11 @@ from PySide6.QtWidgets import (QStyle, QApplication, QCheckBox, QComboBox, QDial
 from config import BROADCAST_IP, DEFAULT_TCP_PORT
 from file_transfer import format_bytes
 from gui_backend import Conversation, GuiBackend
-from gui_theme import apply_theme
+from gui_theme import apply_theme, COLORS, AVATAR_COLORS
 from peer_profile import profile_path
 
 PRESENCE_LABELS = {"online": "Online", "away": "Away", "offline": "Offline"}
-STATUS_COLORS = {"online": "#16A34A", "away": "#D97706", "offline": "#94A3B8"}
-AVATAR_COLORS = ("#DBEAFE", "#EDE9FE", "#DCFCE7", "#FCE7F3", "#FEF3C7")
+STATUS_COLORS = {status: COLORS[status] for status in ("online", "away", "offline")}
 PAGE_SIZE = 80
 
 
@@ -38,6 +37,7 @@ def label(text="", style="", *, wrap=False):
 def button(text, action, style=""):
     widget = QPushButton(text)
     widget.setObjectName(style)
+    widget.setAccessibleName(text or style)
     widget.setCursor(Qt.CursorShape.PointingHandCursor)
     widget.clicked.connect(action)
     return widget
@@ -49,40 +49,119 @@ def frame(style):
     return widget
 
 
-def outline_icon(kind):
-    pixmap = QPixmap(24, 24)
-    pixmap.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setPen(QPen(QColor("#2563EB"), 1.7))
-    if kind in ("Messages", "Notifications"):
-        painter.drawRoundedRect(4, 4, 16, 14, 3, 3)
-        painter.drawLine(7, 18, 7, 21)
-        painter.drawLine(7, 21, 11, 18)
-        painter.drawLine(8, 9, 16, 9)
-        painter.drawLine(8, 13, 14, 13)
-    elif kind in ("Peers", "Groups"):
-        painter.drawEllipse(8, 3, 8, 8)
-        painter.drawArc(4, 13, 16, 14, 0, 180 * 16)
-        if kind == "Groups":
-            painter.drawLine(20, 7, 20, 13)
-            painter.drawLine(17, 10, 23, 10)
-    elif kind == "Files":
-        painter.drawRoundedRect(4, 5, 16, 16, 2, 2)
-        painter.drawLine(4, 10, 20, 10)
-    else:
-        painter.drawEllipse(4, 4, 16, 16)
-        painter.drawEllipse(9, 9, 6, 6)
-    painter.end()
-    return QIcon(pixmap)
-
+def outline_icon(kind, *, on_primary=False):
+    """GUI: vẽ icon cùng nét và tạo màu theo trạng thái Qt."""
+    icon = QIcon()
+    scale = max(1.0, QApplication.instance().devicePixelRatio())
+    for mode, state, color in (
+        (QIcon.Mode.Normal, QIcon.State.Off, COLORS["muted"]),
+        (QIcon.Mode.Normal, QIcon.State.On, COLORS["primary"]),
+        (QIcon.Mode.Active, QIcon.State.Off, COLORS["primary"]),
+        (QIcon.Mode.Active, QIcon.State.On, COLORS["primary"]),
+        (QIcon.Mode.Disabled, QIcon.State.Off, "#A59CAE"),
+    ):
+        pixmap = QPixmap(round(24 * scale), round(24 * scale))
+        pixmap.setDevicePixelRatio(scale)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if on_primary and mode != QIcon.Mode.Disabled:
+            color = "#FFFFFF"
+        pen = QPen(QColor(color), 1.7)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        if kind == "Messages":
+            painter.drawRoundedRect(3, 4, 18, 14, 3, 3)
+            painter.drawLine(7, 18, 7, 21)
+            painter.drawLine(7, 21, 11, 18)
+        elif kind in ("Peers", "Groups", "Invite"):
+            painter.drawEllipse(7, 3, 7, 7)
+            painter.drawArc(3, 12, 15, 15, 0, 180 * 16)
+            if kind == "Groups":
+                painter.drawArc(14, 4, 6, 7, -90 * 16, 180 * 16)
+                painter.drawArc(14, 13, 7, 12, 0, 90 * 16)
+            elif kind == "Invite":
+                painter.drawLine(19, 8, 19, 16)
+                painter.drawLine(15, 12, 23, 12)
+        elif kind == "Files":
+            painter.drawPolyline(QPolygonF([QPointF(3, 8), QPointF(3, 5), QPointF(10, 5),
+                                           QPointF(13, 8), QPointF(21, 8), QPointF(21, 20), QPointF(3, 20), QPointF(3, 8)]))
+        elif kind == "Notifications":
+            painter.drawArc(6, 3, 12, 14, 0, 180 * 16)
+            painter.drawLine(6, 10, 6, 16)
+            painter.drawLine(18, 10, 18, 16)
+            painter.drawLine(6, 16, 4, 18)
+            painter.drawLine(4, 18, 20, 18)
+            painter.drawLine(20, 18, 18, 16)
+            painter.drawArc(10, 19, 4, 3, 180 * 16, 180 * 16)
+        elif kind == "Settings":
+            painter.drawEllipse(5, 5, 14, 14)
+            painter.drawEllipse(9, 9, 6, 6)
+            painter.translate(12, 12)
+            for _ in range(8):
+                painter.drawLine(0, -7, 0, -10)
+                painter.rotate(45)
+        elif kind in ("Info", "Help"):
+            painter.drawEllipse(3, 3, 18, 18)
+            if kind == "Info":
+                painter.drawPoint(12, 7)
+                painter.drawLine(12, 11, 12, 17)
+            else:
+                painter.drawArc(8, 6, 8, 7, -10 * 16, 200 * 16)
+                painter.drawLine(12, 12, 12, 14)
+                painter.drawPoint(12, 18)
+        elif kind == "Back":
+            painter.drawLine(19, 12, 5, 12)
+            painter.drawLine(5, 12, 11, 6)
+            painter.drawLine(5, 12, 11, 18)
+        elif kind == "Attach":
+            path = QPainterPath(QPointF(9, 7))
+            path.lineTo(9, 15)
+            path.cubicTo(9, 19, 15, 19, 15, 15)
+            path.lineTo(15, 7)
+            path.cubicTo(15, 1, 5, 1, 5, 7)
+            path.lineTo(5, 15)
+            path.cubicTo(5, 24, 19, 24, 19, 15)
+            path.lineTo(19, 7)
+            painter.drawPath(path)
+        elif kind == "Send":
+            painter.drawPolygon(QPolygonF([QPointF(3, 10), QPointF(21, 3),
+                                          QPointF(14, 21), QPointF(11, 13)]))
+            painter.drawLine(11, 13, 21, 3)
+        elif kind == "Search":
+            painter.drawEllipse(3, 3, 12, 12)
+            painter.drawLine(14, 14, 21, 21)
+        elif kind in ("Download", "Retry"):
+            if kind == "Retry":
+                painter.drawArc(4, 4, 16, 16, 40 * 16, 285 * 16)
+                painter.drawLine(20, 5, 20, 11)
+                painter.drawLine(20, 11, 14, 10)
+            else:
+                painter.drawLine(12, 3, 12, 16)
+                painter.drawLine(7, 11, 12, 16)
+                painter.drawLine(17, 11, 12, 16)
+                painter.drawLine(4, 18, 4, 21)
+                painter.drawLine(4, 21, 20, 21)
+                painter.drawLine(20, 21, 20, 18)
+        elif kind == "Close":
+            painter.drawLine(6, 6, 18, 18)
+            painter.drawLine(18, 6, 6, 18)
+        else:
+            painter.drawRoundedRect(5, 3, 14, 18, 2, 2)
+            painter.drawLine(8, 9, 16, 9)
+            painter.drawLine(8, 13, 16, 13)
+            painter.drawLine(8, 17, 13, 17)
+        painter.end()
+        icon.addPixmap(pixmap, mode, state)
+    return icon
 
 def avatar(name, key, size=36):
     widget = label((name.strip()[:1] or "?").upper())
     color = AVATAR_COLORS[sum(map(ord, key)) % len(AVATAR_COLORS)]
     widget.setAlignment(Qt.AlignmentFlag.AlignCenter)
     widget.setFixedSize(size, size)
-    widget.setStyleSheet(f"background: {color}; color: #2563EB; font-weight: 750; "
+    widget.setStyleSheet(f"background: {color}; color: {COLORS['primary']}; font-weight: 750; "
                          f"border-radius: {size // 2}px;")
     return widget
 
@@ -236,10 +315,20 @@ class TransferCard(QFrame):
         layout.setContentsMargins(11, 8, 11, 8)
         layout.setSpacing(5)
         top = QHBoxLayout()
-        top.addWidget(avatar(Path(name).suffix.lstrip(".").upper()[:3] or "FILE", name, 32))
-        title = label(name, "peerName", wrap=True)
-        top.addWidget(title, 1)
-        top.addWidget(label(format_bytes(size), "muted"))
+        file_kind = label(Path(name).suffix.lstrip(".").upper()[:4] or "FILE", "fileKind")
+        file_kind.setFixedSize(38, 38)
+        file_kind.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        top.addWidget(file_kind)
+        self._file_name = name
+        self.file_title = label(name, "peerName")
+        self.file_title.setToolTip(name)
+        self.file_title.setAccessibleName(name)
+        self.file_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        details = QVBoxLayout()
+        details.setSpacing(2)
+        details.addWidget(self.file_title)
+        details.addWidget(label(format_bytes(size), "muted"))
+        top.addLayout(details, 1)
         layout.addLayout(top)
         self.preview_action = None
         self.preview = button("", lambda: self.preview_action() if self.preview_action else None, "imagePreview")
@@ -257,6 +346,11 @@ class TransferCard(QFrame):
         controls.addWidget(self.action)
         layout.addLayout(controls)
         self.update_state("Chờ tải xuống", None, "Tải xuống")
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.file_title.setText(self.file_title.fontMetrics().elidedText(
+            self._file_name, Qt.TextElideMode.ElideRight, max(40, self.width() - 72)))
 
     def set_preview(self, image, action):
         """GUI: hiển thị ảnh thu nhỏ đã được worker giải mã."""
@@ -276,6 +370,9 @@ class TransferCard(QFrame):
         self.action.setVisible(bool(action))
         self.action.setEnabled(bool(action))
         self.action.setText(action or "Tải xuống")
+        self.action.setIcon(outline_icon("Retry" if action == "Tải lại" else
+                                        "Files" if action in ("Mở thư mục", "Chi tiết") else "Download"))
+        self.action.setAccessibleName(action or "Tải xuống")
         self.action.setToolTip("Tải tiếp phần đã nhận và kiểm tra SHA-256" if action == "Tải lại" else "")
 
 
@@ -323,13 +420,14 @@ class MainWindow(QMainWindow):
         self._limit = PAGE_SIZE
         self._view_changed = True
         self._nav_mode = "Messages"
+        self._conversation_filter = "all"
         self._info_requested = True
         self._info_signature = None
         self._busy = False
         self._ready = False
         self._closing = False
         self._can_close = False
-        self.setWindowTitle("LAN Chat · Desktop")
+        self.setWindowTitle("LAN Chat · " + self.chat.name)
         self.resize(1280, 800)
         self.setMinimumSize(680, 500)
         self._build_ui()
@@ -358,7 +456,14 @@ class MainWindow(QMainWindow):
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         splitter.addWidget(self._build_information())
-        splitter.setSizes([260, 690, 250])
+        self.information_dialog = QDialog(self)
+        self.information_dialog.setWindowTitle("Thông tin hội thoại")
+        self.information_dialog.resize(304, 600)
+        self.information_dialog.setModal(False)
+        info_layout = QVBoxLayout(self.information_dialog)
+        info_layout.setContentsMargins(0, 0, 0, 0)
+        self.information_dialog.finished.connect(self._information_closed)
+        splitter.setSizes([280, 690, 264])
         edge.addWidget(splitter, 1)
         self.setCentralWidget(center)
         self.toast = frame("toast")
@@ -382,55 +487,66 @@ class MainWindow(QMainWindow):
         self.auto_invite_box.setChecked(True)
         self.auto_invite_box.toggled.connect(self.backend.set_auto_accept_invites)
         self.invite_drawer.layout().insertWidget(2, self.auto_invite_box)
-        self.auto_download_box = QCheckBox("Tự động tải tệp nhận được (giống CLI)")
-        self.auto_download_box.toggled.connect(self._set_auto_download)
-        self.transfer_drawer.layout().insertWidget(2, self.auto_download_box)
-        self.auto_download_box.setChecked(True)
         self._update_actions()
 
     def _build_rail(self):
         rail = frame("rail")
-        rail.setFixedWidth(68)
+        rail.setFixedWidth(64)
         layout = QVBoxLayout(rail)
-        layout.setContentsMargins(10, 24, 10, 16)
-        layout.setSpacing(12)
-        self.nav_buttons = {}
-        self.nav_badges = {}
-        for name in ("Messages", "Peers", "Groups", "Files", "Notifications", "Settings"):
+        layout.setContentsMargins(10, 12, 10, 12)
+        layout.setSpacing(6)
+        mark = label("LC", "mark")
+        mark.setFixedSize(32, 32)
+        mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        mark.setToolTip("LAN Chat")
+        layout.addWidget(mark, alignment=Qt.AlignmentFlag.AlignHCenter)
+        layout.addSpacing(12)
+        self.nav_buttons, self.nav_badges = {}, {}
+        names = {"Messages": "Hội thoại", "Peers": "Peers", "Groups": "Nhóm", "Files": "Tệp",
+                 "Notifications": "Thông báo", "Settings": "Cài đặt"}
+        for name in names:
+            if name == "Settings":
+                self.invite_button = button("", lambda: self.invite_drawer.show(), "railAction")
+                self.invite_button.setIcon(outline_icon("Invite"))
+                self.invite_button.setIconSize(QSize(22, 22))
+                self.invite_button.setFixedSize(44, 44)
+                self.invite_button.setToolTip("Lời mời nhóm")
+                self.invite_button.setAccessibleName("Lời mời nhóm")
+                self.invite_badge = label("", "badge")
+                self.invite_badge.setParent(self.invite_button)
+                self.invite_badge.setGeometry(24, 0, 20, 20)
+                self.invite_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                self.invite_badge.hide()
+                layout.addWidget(self.invite_button)
+                layout.addStretch()
             control = button("", lambda checked=False, name=name: self._navigate(name), "railAction")
             control.setIcon(outline_icon(name))
-            control.setIconSize(QSize(24, 24))
+            control.setIconSize(QSize(22, 22))
             control.setFixedSize(44, 44)
-            control.setToolTip(name)
-            control.setAccessibleName(name)
+            control.setToolTip(names[name])
+            control.setAccessibleName(names[name])
             control.setCheckable(True)
             control.setChecked(name == "Messages")
             self.nav_buttons[name] = control
             badge = label("", "badge")
             badge.setParent(control)
-            badge.setGeometry(27, 0, 19, 19)
+            badge.setGeometry(24, 0, 20, 20)
             badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             badge.hide()
             self.nav_badges[name] = badge
             layout.addWidget(control)
         self.transfer_button = self.nav_buttons["Files"]
         self.notice_button = self.nav_buttons["Notifications"]
-        self.invite_button = button("Lời mời", lambda: self.invite_drawer.show(), "railAction")
-        self.invite_button.setFixedWidth(48)
-        self.invite_button.setToolTip("Lời mời nhóm")
-        layout.addWidget(self.invite_button)
-        layout.addStretch()
-        self.back_button = button("↶", self._back, "railAction")
-        self.back_button.setToolTip("Về sảnh")
-        self.help_button = button("?", self._show_help, "railAction")
-        self.help_button.setToolTip("Trợ giúp")
-        layout.addWidget(self.back_button)
-        layout.addWidget(self.help_button)
-        layout.addWidget(avatar(self.chat.name, self.chat.peer_id, 40), alignment=Qt.AlignmentFlag.AlignHCenter)
+        layout.addWidget(avatar(self.chat.name, self.chat.peer_id, 32),
+                         alignment=Qt.AlignmentFlag.AlignHCenter)
         self.status_box = QComboBox()
-        self.status_box.addItem("●", "online")
-        self.status_box.addItem("◐", "away")
-        self.status_box.setToolTip("Trạng thái cá nhân: Online / Away")
+        self.status_box.setObjectName("selfStatus")
+        self.status_box.addItem("Online", "online")
+        self.status_box.addItem("Away", "away")
+        self.status_box.setFixedHeight(26)
+        self.status_box.setToolTip("Trạng thái cá nhân")
+        self.status_box.setAccessibleName("Trạng thái cá nhân")
         self.status_box.activated.connect(self._change_status)
         layout.addWidget(self.status_box)
         return rail
@@ -439,13 +555,17 @@ class MainWindow(QMainWindow):
         badge = self.nav_badges[name]
         badge.setText(str(min(count, 99)))
         badge.setVisible(count > 0)
-        self.nav_buttons[name].setToolTip(f"{name} · {count}" if count else name)
+        title = self.nav_buttons[name].accessibleName()
+        self.nav_buttons[name].setToolTip(f"{title} · {count}" if count else title)
 
     def _navigate(self, name):
         for key, control in self.nav_buttons.items():
             control.setChecked(key == name)
         if name in ("Messages", "Peers", "Groups"):
             self._nav_mode = name
+            self._conversation_filter = "all"
+            for key, control in self.filter_buttons.items():
+                control.setChecked(key == "all")
             self.peer_list.setVisible(name != "Groups")
             self.peer_count.setVisible(name != "Groups")
             self.group_list.setVisible(name != "Peers")
@@ -459,7 +579,7 @@ class MainWindow(QMainWindow):
 
     def _settings(self):
         dialog = QDialog(self)
-        dialog.setWindowTitle("Settings")
+        dialog.setWindowTitle("Cài đặt")
         dialog.setMinimumWidth(320)
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(24, 24, 24, 24)
@@ -467,37 +587,64 @@ class MainWindow(QMainWindow):
         layout.addWidget(label(f"Peer ID\n{self.chat.peer_id}", "muted", wrap=True))
         layout.addWidget(button("Tùy chọn tải tệp", self.transfer_drawer.show))
         layout.addWidget(button("Tùy chọn lời mời", self.invite_drawer.show))
-        layout.addWidget(button("Trợ giúp", self._show_help))
+        self.help_button = button("Trợ giúp", self._show_help)
+        self.help_button.setIcon(outline_icon("Help"))
+        layout.addWidget(self.help_button)
         layout.addWidget(button("Đóng", dialog.close))
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         dialog.show()
 
     def _build_sidebar(self):
         sidebar = frame("sidebar")
+        self.sidebar = sidebar
         sidebar.setMinimumWidth(240)
-        sidebar.setMaximumWidth(280)
+        sidebar.setMaximumWidth(320)
         layout = QVBoxLayout(sidebar)
-        layout.setContentsMargins(13, 17, 13, 13)
-        layout.setSpacing(9)
-        layout.addWidget(label("Messages", "brand"))
-        self.lan_label = label("●  Đang khởi động mạng LAN", "status")
+        layout.setContentsMargins(16, 24, 16, 16)
+        layout.setSpacing(12)
+        title = QHBoxLayout()
+        title.addWidget(label("Hội thoại", "brand"))
+        self.unread_total = label("", "unreadTotal")
+        title.addWidget(self.unread_total)
+        title.addStretch()
+        layout.addLayout(title)
+        self.lan_label = label("Đang khởi động mạng LAN", "status")
         self.search = QLineEdit(placeholderText="Tìm peer hoặc phòng…")
+        self.search.setAccessibleName("Tìm kiếm hội thoại")
+        self.search.addAction(outline_icon("Search"), QLineEdit.ActionPosition.LeadingPosition)
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self._update_sidebar)
         layout.addWidget(self.search)
+        filters = QHBoxLayout()
+        filters.setSpacing(2)
+        self.filter_buttons = {}
+        for key, text in (("all", "Tất cả"), ("unread", "Chưa đọc"), ("groups", "Nhóm")):
+            control = button(text, lambda checked=False, key=key: self._filter_conversations(key), "filter")
+            control.setCheckable(True)
+            control.setChecked(key == "all")
+            self.filter_buttons[key] = control
+            filters.addWidget(control)
+        layout.addLayout(filters)
         self.peer_count = label("CHAT RIÊNG", "eyebrow")
         layout.addWidget(self.peer_count)
         self.peer_list = QListWidget()
+        self.peer_list.setAccessibleName("Hội thoại riêng")
+        self.peer_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.peer_list.itemActivated.connect(self._activate_item)
         self.peer_list.itemClicked.connect(self._activate_item)
         layout.addWidget(self.peer_list, 3)
-        groups = QHBoxLayout()
-        self.group_count = label("GROUPS", "eyebrow")
+        self.group_header = QWidget()
+        groups = QHBoxLayout(self.group_header)
+        groups.setContentsMargins(0, 0, 0, 0)
+        self.group_count = label("NHÓM", "eyebrow")
         groups.addWidget(self.group_count, 1)
         self.create_button = button("+ Nhóm", self._create_group)
+        self.create_button.setToolTip("Tạo phòng nhóm mới")
         groups.addWidget(self.create_button)
-        layout.addLayout(groups)
+        layout.addWidget(self.group_header)
         self.group_list = QListWidget()
+        self.group_list.setAccessibleName("Hội thoại nhóm")
+        self.group_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.group_list.itemActivated.connect(self._activate_item)
         self.group_list.itemClicked.connect(self._activate_item)
         layout.addWidget(self.group_list, 2)
@@ -505,14 +652,23 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.lan_label)
         return sidebar
 
+    def _filter_conversations(self, key):
+        self._conversation_filter = key
+        self._nav_mode = "Messages"
+        for name, control in self.nav_buttons.items():
+            control.setChecked(name == "Messages")
+        for name, control in self.filter_buttons.items():
+            control.setChecked(name == key)
+        self._update_sidebar()
+
     def _build_information(self):
         self.information = frame("information")
         self.information.setMinimumWidth(240)
-        self.information.setMaximumWidth(280)
+        self.information.setMaximumWidth(300)
         outer = QVBoxLayout(self.information)
         outer.setContentsMargins(16, 20, 16, 16)
         header = QHBoxLayout()
-        header.addWidget(label("Information", "peerName"), 1)
+        header.addWidget(label("Thông tin hội thoại", "peerName"), 1)
         header.addWidget(button("×", self._toggle_information, "dismiss"))
         outer.addLayout(header)
         scroll = QScrollArea(widgetResizable=True)
@@ -527,11 +683,22 @@ class MainWindow(QMainWindow):
         outer.addWidget(scroll)
         return self.information
 
+    def _information_closed(self, _):
+        self._info_requested = False
+
     def _toggle_information(self):
-        self._info_requested = not self.information.isVisible()
-        if self._info_requested and self.width() < 1060:
-            self.resize(1100, self.height())
-        self.information.setVisible(self._info_requested)
+        if self.width() < 1100:
+            if self.information_dialog.isVisible():
+                self.information_dialog.close()
+            else:
+                self._info_requested = True
+                self.information_dialog.layout().addWidget(self.information)
+                self.information.show()
+                self.information_dialog.show()
+                self.information_dialog.raise_()
+        else:
+            self._info_requested = not self.information.isVisible()
+            self.information.setVisible(self._info_requested)
         self._update_information()
         self._update_actions()
 
@@ -547,7 +714,8 @@ class MainWindow(QMainWindow):
                        (meta["sender_id"] == convo[1] or entry.get("target") == convo[1]))
             if matches and not key[2]:
                 shared.append((key, meta["file_name"], meta["file_size"], entry.get("event")))
-        members = [(key, self._name(key), self.peers.get(key, {}).get("status") if key in self.online else "offline")
+        members = [(key, self._name(key), self.chat.discovery._get_status() if key == self.chat.peer_id else
+                    self.peers.get(key, {}).get("status", "online") if key in self.online else "offline")
                    for key in room.get("members", []) + room.get("offline_members", [])]
         signature = repr((convo, peer, room, shared, members, self.connected, self._connection_state))
         if signature == self._info_signature:
@@ -565,9 +733,16 @@ class MainWindow(QMainWindow):
         self.info_rows.addWidget(avatar("#" if grouped else name, convo[1], 64), alignment=Qt.AlignmentFlag.AlignHCenter)
         self.info_rows.addWidget(label(name, "heading", wrap=True), alignment=Qt.AlignmentFlag.AlignHCenter)
         if grouped:
-            self.info_rows.addWidget(label(f"Members · {len(members)}", "eyebrow"))
+            self.info_rows.addWidget(label(f"THÀNH VIÊN · {len(members)}", "eyebrow"))
             for key, member_name, presence in members:
-                self.info_rows.addWidget(label(f"{member_name} · {PRESENCE_LABELS.get(presence, 'Offline')}", wrap=True))
+                row = QWidget()
+                member_layout = QHBoxLayout(row)
+                member_layout.setContentsMargins(0, 4, 0, 4)
+                member_layout.addWidget(avatar(member_name, key, 32))
+                member_layout.addWidget(label(f"{member_name}\n{PRESENCE_LABELS.get(presence, 'Offline')}", wrap=True), 1)
+                member_layout.addWidget(label("Bạn" if key == self.chat.peer_id else
+                                              "TCP" if key in room.get("members", []) else "Ngắt TCP", "rowStatus"))
+                self.info_rows.addWidget(row)
             for text, action in (("Thành viên và kết nối", self._show_members),
                                  ("Mời thêm", self._invite_more), ("Rời nhóm", self._close_conversation)):
                 control = button(text, action)
@@ -578,16 +753,16 @@ class MainWindow(QMainWindow):
         else:
             presence = peer.get("status", "online") if convo[1] in self.online else "offline"
             self.info_rows.addWidget(label("● " + PRESENCE_LABELS[presence], "muted"))
-            self.info_rows.addWidget(label("NETWORK DETAILS", "eyebrow"))
+            self.info_rows.addWidget(label("KẾT NỐI MẠNG", "eyebrow"))
             endpoint_valid = convo[1] in self.online
-            details = [("IP Address", peer.get("ip", "—") if endpoint_valid else "—"),
-                       ("TCP Port", str(peer.get("tcp_port", "—")) if endpoint_valid else "—"),
-                       ("Session", "Connected" if convo[1] in self.connected else self._connection_state.get(convo[1], "Disconnected")),
-                       ("Discovery", "UDP Broadcast"), ("Peer ID", "\n".join(convo[1][i:i+16] for i in range(0,len(convo[1]),16)))]
+            details = [("Địa chỉ IP", peer.get("ip", "—") if endpoint_valid else "—"),
+                       ("Cổng TCP", str(peer.get("tcp_port", "—")) if endpoint_valid else "—"),
+                       ("Phiên TCP", "Đã kết nối" if convo[1] in self.connected else "Chưa kết nối"),
+                       ("Phát hiện peer", "UDP Broadcast"), ("Peer ID", "\n".join(convo[1][i:i+16] for i in range(0,len(convo[1]),16)))]
             for title, value in details:
                 self.info_rows.addWidget(label(title, "muted"))
                 self.info_rows.addWidget(label(value, wrap=True))
-        self.info_rows.addWidget(label(f"SHARED FILES · {len(shared)}", "eyebrow"))
+        self.info_rows.addWidget(label(f"TỆP ĐÃ CHIA SẺ · {len(shared)}", "eyebrow"))
         for key, name, size, state in shared:
             control = button(f"{name[:25]}{'…' if len(name) > 25 else ''}\n{format_bytes(size)}", lambda checked=False, key=key: self._inline_file_action(key))
             control.setToolTip(name)
@@ -602,8 +777,14 @@ class MainWindow(QMainWindow):
         layout.setSpacing(0)
         header = frame("chatHeader")
         top = QHBoxLayout(header)
-        top.setContentsMargins(19, 12, 15, 12)
-        top.setSpacing(12)
+        top.setContentsMargins(16, 12, 16, 12)
+        top.setSpacing(8)
+        self.back_button = button("", self._back, "iconAction")
+        self.back_button.setIcon(outline_icon("Back"))
+        self.back_button.setFixedSize(44, 44)
+        self.back_button.setToolTip("Về sảnh, giữ kết nối nền")
+        self.back_button.setAccessibleName("Về sảnh")
+        top.addWidget(self.back_button)
         self.header_avatar = avatar("L", self.chat.peer_id, 41)
         top.addWidget(self.header_avatar)
         headings = QVBoxLayout()
@@ -615,7 +796,10 @@ class MainWindow(QMainWindow):
         self.subtitle.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         headings.addWidget(self.subtitle)
         top.addLayout(headings, 1)
-        self.info_button = button("ⓘ", self._toggle_information)
+        self.info_button = button("", self._toggle_information, "iconAction")
+        self.info_button.setIcon(outline_icon("Info"))
+        self.info_button.setFixedSize(44, 44)
+        self.info_button.setAccessibleName("Thông tin hội thoại")
         self.info_button.setToolTip("Đóng / mở thông tin hội thoại")
         self.members_button = button("Thành viên", self._show_members)
         self.add_button = button("Mời thêm", self._invite_more)
@@ -668,8 +852,8 @@ class MainWindow(QMainWindow):
         canvas = QWidget()
         canvas.setObjectName("timelineCanvas")
         self.messages = QVBoxLayout(canvas)
-        self.messages.setContentsMargins(21, 15, 21, 12)
-        self.messages.setSpacing(9)
+        self.messages.setContentsMargins(24, 16, 24, 16)
+        self.messages.setSpacing(12)
         self.messages.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.history_button = button("Xem các tin trước", self._load_earlier)
         self.messages.addWidget(self.history_button, alignment=Qt.AlignmentFlag.AlignHCenter)
@@ -678,24 +862,37 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.content_stack, 1)
 
         bottom = QWidget()
+        bottom.setObjectName("composerFooter")
         bottom_layout = QVBoxLayout(bottom)
-        bottom_layout.setContentsMargins(15, 7, 15, 10)
+        bottom_layout.setContentsMargins(24, 8, 24, 12)
         bottom_layout.setSpacing(5)
         self.composer_panel = frame("composerPanel")
         compose = QHBoxLayout(self.composer_panel)
         compose.setContentsMargins(8, 4, 8, 4)
-        self.pick_button = button("Đính kèm", self._choose_file)
-        self.pick_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_FileIcon))
+        self.pick_button = button("", self._choose_file, "attachAction")
+        self.pick_button.setIcon(outline_icon("Attach"))
+        self.pick_button.setIconSize(QSize(24, 24))
+        self.pick_button.setFixedSize(44, 44)
+        self.pick_button.setToolTip("Đính kèm tệp")
+        self.pick_button.setAccessibleName("Đính kèm tệp")
         compose.addWidget(self.pick_button, alignment=Qt.AlignmentFlag.AlignBottom)
         self.composer = Composer()
         self.composer.setObjectName("composer")
         self.composer.setPlaceholderText("Nhập tin nhắn hoặc kéo thả tệp…")
-        self.composer.setFixedHeight(56)
+        self.composer.setFixedHeight(48)
+        self.composer.setAccessibleName("Soạn tin nhắn")
+        self.composer.textChanged.connect(self._resize_composer)
+        self.composer.document().documentLayout().documentSizeChanged.connect(self._resize_composer)
         self.composer.files_dropped.connect(self._share_paths)
         self.composer.send_requested.connect(self._send)
         self.composer.textChanged.connect(self._draft_changed)
         compose.addWidget(self.composer, 1)
-        self.send_button = button("Gửi  ↗", self._send, "accent")
+        self.send_button = button("", self._send, "sendAction")
+        self.send_button.setFixedSize(44, 44)
+        self.send_button.setAccessibleName("Gửi tin nhắn")
+        self.send_button.setIconSize(QSize(24, 24))
+        self.send_button.setIcon(outline_icon("Send", on_primary=True))
+        self.send_button.setToolTip("Gửi tin nhắn (Enter)")
         compose.addWidget(self.send_button, alignment=Qt.AlignmentFlag.AlignBottom)
         self.typing_label = label("", "typingIndicator")
         self.typing_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -770,6 +967,14 @@ class MainWindow(QMainWindow):
 
     def _update_sidebar(self, *_):
         query = self.search.text().strip().casefold()
+        total_unread = sum(self.unread.values()) + sum(room.get("unread", 0) for room in self.rooms.values())
+        self.unread_total.setText(f"({total_unread})" if total_unread else "")
+        self.unread_total.setAccessibleName(f"Tổng số tin chưa đọc: {total_unread}")
+        groups_only = self._nav_mode == "Groups" or self._conversation_filter == "groups"
+        self.peer_list.setVisible(not groups_only)
+        self.peer_count.setVisible(not groups_only)
+        self.group_list.setVisible(self._nav_mode != "Peers")
+        self.group_header.setVisible(self._nav_mode != "Peers")
         peers, rooms = [], []
         names = Counter(peer["name"].casefold() for peer in self.peers.values())
         for peer_id, peer in self.peers.items():
@@ -795,16 +1000,20 @@ class MainWindow(QMainWindow):
             convo, name, _, status, _, _, stamp = entry
             return -stamp, status == "offline", name.casefold(), convo[1]
 
+        if self._conversation_filter == "unread":
+            peers = [entry for entry in peers if entry[4]]
+            rooms = [entry for entry in rooms if entry[4]]
         peers.sort(key=lambda entry: (entry[3] == "offline", *order(entry)))
         rooms.sort(key=order)
-        signature = peers, rooms, self.selected, self._nav_mode
+        signature = peers, rooms, self.selected, self._nav_mode, self._conversation_filter
         if signature == self._list_signature:
             return
         self._list_signature = signature
-        self.peer_count.setText(f"PEERS · {len(peers)}")
-        self.group_count.setText(f"GROUPS · {len(rooms)}")
-        self._fill_list(self.peer_list, peers, "Chưa có peer", query)
-        self._fill_list(self.group_list, rooms, "Chưa có phòng nhóm", query)
+        self.peer_count.setText(f"CHAT RIÊNG · {len(peers)}")
+        self.group_count.setText(f"NHÓM · {len(rooms)}")
+        empty = "Không có tin chưa đọc" if self._conversation_filter == "unread" else None
+        self._fill_list(self.peer_list, peers, empty or "Chưa có peer", query)
+        self._fill_list(self.group_list, rooms, empty or "Chưa có phòng nhóm", query)
 
     def _sidebar_entry(self, convo, name, description, status, unread):
         record = self.previews.get(convo, {})
@@ -824,7 +1033,7 @@ class MainWindow(QMainWindow):
         section = None
         for convo, name, description, status, unread, preview, stamp in items:
             if widget is self.peer_list:
-                current = "OFFLINE PEERS" if status == "offline" else "ONLINE PEERS"
+                current = "OFFLINE" if status == "offline" else "ONLINE / AWAY"
                 if current != section:
                     section = current
                     count = sum((entry[3] == "offline") == (status == "offline") for entry in items)
@@ -841,6 +1050,7 @@ class MainWindow(QMainWindow):
             widget.addItem(item)
             row = QWidget()
             row.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            row.setToolTip(item.toolTip())
             line = QHBoxLayout(row)
             line.setContentsMargins(6, 4, 8, 4)
             line.setSpacing(10)
@@ -856,7 +1066,9 @@ class MainWindow(QMainWindow):
             words.setSpacing(1)
             for value, style in ((name, "peerName"), (preview or "Chưa có tin nhắn", "preview"),
                                  (("●  " if status else "") + description, "rowStatus")):
-                part = label(value[:160], style)
+                width = max(60, widget.viewport().width() - 112)
+                value = widget.fontMetrics().elidedText(value, Qt.TextElideMode.ElideRight, width)
+                part = label(value, style)
                 part.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
                 if style == "rowStatus" and status:
                     part.setStyleSheet(f"color: {STATUS_COLORS[status]};")
@@ -930,16 +1142,32 @@ class MainWindow(QMainWindow):
                    "TCP chưa kết nối")
             subtitle = f"{PRESENCE_LABELS[status]}  ·  {tcp}"
             initial = title[:1].upper()
-        self.title.setText(title)
+        self.title.setText(self.title.fontMetrics().elidedText(
+            title, Qt.TextElideMode.ElideRight, max(0, self.title.width())))
         self.title.setToolTip(title)
-        self.subtitle.setText(subtitle)
+        self.subtitle.setText(self.subtitle.fontMetrics().elidedText(
+            subtitle, Qt.TextElideMode.ElideRight, max(0, self.subtitle.width())))
+        self.subtitle.setToolTip(subtitle)
         self.header_avatar.setText(initial)
+        identity = selected[1] if selected else self.chat.peer_id
+        color = AVATAR_COLORS[sum(map(ord, identity)) % len(AVATAR_COLORS)]
+        self.header_avatar.setStyleSheet(f"background: {color}; color: {COLORS['primary']}; "
+                                        "font-weight: 700; border-radius: 20px;")
         if self._busy:
             self.hint.setText("Đang xử lý thao tác mạng…")
         elif selected is not None and not sendable:
             self.hint.setText("Bạn có thể gõ nháp trong lúc chờ kết nối.")
         else:
             self.hint.setText("Enter để gửi  ·  Shift+Enter để xuống dòng")
+
+    def _resize_composer(self, _size=None):
+        block, lines = self.composer.document().begin(), 0
+        while block.isValid():
+            lines += block.layout().lineCount() or 1
+            block = block.next()
+        height = min(136, max(48, lines * self.composer.fontMetrics().lineSpacing() + 20))
+        if self.composer.height() != height:
+            self.composer.setFixedHeight(height)
 
     def _draft_changed(self):
         if not self._loading_draft:
@@ -1010,13 +1238,6 @@ class MainWindow(QMainWindow):
     def _back(self):
         self.backend.submit("Về sảnh", self.backend.back, done=self._display)
 
-    def _set_auto_download(self, enabled):
-        self.chat.set_auto_download_files(enabled)
-        if enabled:
-            for key, entry in list(self.transfers.items()):
-                if entry["event"] == "FILE_OFFER":
-                    self._transfer_action(key)
-
     def _show_help(self):
         dialog = Drawer(self, "Trợ giúp", "Các thao tác tương đương CLI.", "")
         dialog.empty.hide()
@@ -1027,8 +1248,8 @@ class MainWindow(QMainWindow):
             ("/leave [peer_id]", "Chọn peer rồi nhấn Ngắt TCP."),
             ("/history [peer_id]", "Chọn peer để xem lịch sử, kể cả sau khi ngắt TCP."),
             ("/status <online|away>", "Đổi Online/Away ở góc dưới sidebar."),
+            ("/files, /download <sender_id> <transfer_id>", "Chọn Tải xuống trên thẻ tệp; Tải lại nếu có lỗi."),
             ("/sendfile <path>, /group sendfile <path>", "Nhấn + Tệp trong hội thoại đang mở."),
-            ("Nhận tệp", "Mục Tệp: tải tự động như CLI hoặc tắt tùy chọn để tải thủ công."),
             ("/group create, list, open", "Nhấn + Nhóm; danh sách phòng ở sidebar; chọn phòng để mở."),
             ("/group history, members", "Lịch sử trong phòng và nút Thành viên (menu Nhóm ở cửa sổ nhỏ)."),
             ("Lời mời nhóm", "Tự động nhận như CLI; tắt tùy chọn trong mục Lời mời để tự chấp nhận/từ chối."),
@@ -1117,7 +1338,8 @@ class MainWindow(QMainWindow):
         if records[:len(self._rendered)] != self._rendered:
             self._clear_messages()
             self.history_button.setVisible(more)
-        previous = message_time(self._rendered[-1].get("timestamp")) if self._rendered else None
+        previous_message = self._rendered[-1] if self._rendered else None
+        previous = message_time(previous_message.get("timestamp")) if previous_message else None
         for message in records[len(self._rendered):]:
             when = message_time(message.get("timestamp"))
             if when and (previous is None or previous.date() != when.date()):
@@ -1125,7 +1347,8 @@ class MainWindow(QMainWindow):
                 separator = label(date, "daySeparator")
                 self.messages.addWidget(separator, alignment=Qt.AlignmentFlag.AlignHCenter)
             previous = when or previous
-            row = self._message_row(message)
+            row = self._message_row(message, previous_message)
+            previous_message = message
             self.messages.addWidget(row)
             self._row_widgets.append((record_key(message), row))
         self._rendered = records
@@ -1146,7 +1369,7 @@ class MainWindow(QMainWindow):
 
         QTimer.singleShot(0, restore_scroll)
 
-    def _message_row(self, message):
+    def _message_row(self, message, previous=None):
         row = QWidget()
         line = QHBoxLayout(row)
         line.setContentsMargins(0, 0, 0, 0)
@@ -1159,16 +1382,27 @@ class MainWindow(QMainWindow):
             line.addStretch()
             return row
         mine = message["sender_id"] == self.chat.peer_id or message.get("is_me", False)
+        grouped = bool(previous and previous.get("kind") != "system"
+                       and previous.get("sender_id") == message["sender_id"]
+                       and 0 <= message.get("timestamp", 0) - previous.get("timestamp", 0) < 120)
+        row.setProperty("groupedMessage", grouped)
+        if not mine:
+            if grouped:
+                line.addSpacing(40)
+            else:
+                line.addWidget(avatar(message.get("sender_name") or self._name(message["sender_id"]),
+                                      message["sender_id"], 32), alignment=Qt.AlignmentFlag.AlignTop)
+        line.setSpacing(8)
         line.setAlignment(Qt.AlignmentFlag.AlignRight if mine else Qt.AlignmentFlag.AlignLeft)
         bubble = frame("bubbleOut" if mine else "bubbleIn")
-        bubble.setMaximumWidth(500)
+        bubble.setMaximumWidth(560)
         bubble.setProperty("messageText", message.get("content", ""))
         bubble.setProperty("fileBubble", bool(message.get("transfer_id")))
         self._size_bubble(bubble)
         box = QVBoxLayout(bubble)
         box.setContentsMargins(13, 9, 13, 8)
         box.setSpacing(5)
-        if not mine and self.selected[0] == "group":
+        if not mine and not grouped and self.selected[0] == "group":
             sender = message.get("sender_name") or self._name(message["sender_id"])
             box.addWidget(label(sender, "sender", wrap=True))
         transfer_id = message.get("transfer_id")
@@ -1201,14 +1435,21 @@ class MainWindow(QMainWindow):
             self._tx_labels[key] = meta, when
             self._refresh_tx_label(key)
         line.addWidget(bubble)
+        if mine:
+            if grouped:
+                line.addSpacing(40)
+            else:
+                line.addWidget(avatar(self.chat.name, self.chat.peer_id, 32),
+                               alignment=Qt.AlignmentFlag.AlignTop)
         return row
 
     def _size_bubble(self, bubble):
-        available = max(160, self.timeline.viewport().width() - 44)
+        available = max(160, self.timeline.viewport().width() - 88)
         text = bubble.property("messageText") or ""
         desired = (320 if bubble.property("fileBubble") else
                    max(170, max((bubble.fontMetrics().horizontalAdvance(line) for line in text.splitlines()), default=0) + 32))
-        bubble.setFixedWidth(min(500, available, desired))
+        limit = max(160, int(available * 0.70))
+        bubble.setFixedWidth(min(560, limit, desired))
 
     def _resize_bubbles(self):
         if self._closing:
@@ -1422,7 +1663,8 @@ class MainWindow(QMainWindow):
         line.addWidget(button("Tham gia", lambda: self._answer_invite(request_id, True), "accent"))
         self.invite_rows[request_id] = row
         self.invite_drawer.rows.insertWidget(1, row)
-        self.invite_button.setText(f"Lời mời\n{len(self.invites)}")
+        self.invite_badge.setText(str(len(self.invites)))
+        self.invite_badge.setVisible(bool(self.invites))
         self._show_notice(f"Lời mời vào {invitation.name} · mở mục Lời mời để phản hồi.")
 
     def _answer_invite(self, request_id, accepted):
@@ -1439,7 +1681,8 @@ class MainWindow(QMainWindow):
             row.hide()
             row.deleteLater()
         self.invite_drawer.empty.setVisible(not self.invites)
-        self.invite_button.setText(f"Lời mời\n{len(self.invites)}" if self.invites else "Lời mời")
+        self.invite_badge.setText(str(len(self.invites)))
+        self.invite_badge.setVisible(bool(self.invites))
 
     def _update_transfer(self, event):
         metadata = event["metadata"]
@@ -1447,6 +1690,10 @@ class MainWindow(QMainWindow):
         key = metadata["sender_id"], metadata["transfer_id"], endpoint
         entry = self.transfers.get(key)
         kind = event["event"]
+        if kind == "FILE_OFFER_UPDATED" and entry is not None:
+            entry["metadata"] = dict(metadata)
+            entry["source"] = event["source"]
+            return
         if entry is None:
             card = TransferCard(metadata["file_name"], metadata["file_size"],
                                 lambda: self._transfer_action(key))
@@ -1460,7 +1707,8 @@ class MainWindow(QMainWindow):
         percent = min(100, 100 * current // total) if total else 100
         if kind == "FILE_OFFER":
             state, progress, action = f"Từ {event['source']} · chờ tải", None, "Tải xuống"
-            self._show_notice(f"{event['source']} chia sẻ {metadata['file_name']}")
+            if not event.get("silent"):
+                self._show_notice(f"{event['source']} chia sẻ {metadata['file_name']}")
         elif kind == "FILE_SHARED":
             outcome = self._metadata_states.get(key)
             state = transport_text(outcome, group=True) if outcome else "Đã chia sẻ metadata"
@@ -1501,6 +1749,7 @@ class MainWindow(QMainWindow):
                 entry["preview_path"] = path
                 self.backend.request_preview(path)
         self._refresh_transfer_badge()
+        self._update_information()
 
     def _refresh_inline_file(self, key):
         entry = self.transfers.get(key)
@@ -1564,8 +1813,9 @@ class MainWindow(QMainWindow):
                 entry["display_state"] = previous_display
                 entry["card"].update_state(*entry["display_state"])
                 self._refresh_inline_file(key)
-            self.backend.submit("Tải tệp", self.chat.download_file, entry["metadata"], entry.get("source", "Peer"),
-                                retry=previous == "FILE_ERROR", failed=restore)
+            self.backend.submit("Tải tệp", self.chat.download_offered_file,
+                                entry["metadata"]["sender_id"], entry["metadata"]["transfer_id"],
+                                failed=restore)
 
     def _preview_ready(self, path, image):
         if image.isNull():
@@ -1692,12 +1942,26 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if hasattr(self, "information"):
-            self.information.setVisible(self._info_requested and self.width() >= 1060)
+        if hasattr(self, "information_dialog"):
+            wide = self.width() >= 1100
+            if wide and self.information.parentWidget() is not self.splitter:
+                self.splitter.addWidget(self.information)
+                self.information_dialog.hide()
+            if not self.information_dialog.isVisible():
+                self.information.setVisible(self._info_requested and wide)
         if hasattr(self, "composer"):
+            compact = self.width() < 900
+            self.sidebar.setMaximumWidth(240 if compact else 320)
+            if compact:
+                sizes = self.splitter.sizes()
+                sizes[0], sizes[1] = 240, max(1, self.splitter.width() - 241)
+                sizes[2:] = [0] * (len(sizes) - 2)
+                self.splitter.setSizes(sizes)
             self._update_actions()
             self._place_toast()
             QTimer.singleShot(0, self._resize_bubbles)
+            QTimer.singleShot(0, self._resize_composer)
+            QTimer.singleShot(0, self._update_actions)
 
     def closeEvent(self, event):
         if self._can_close:

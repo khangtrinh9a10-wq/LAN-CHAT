@@ -38,7 +38,7 @@ class ChatApp:
 
     def __init__(self, name: str, port: int = DEFAULT_TCP_PORT,
                  broadcast_ip: str = BROADCAST_IP, udp_port: int | None = None,
-                 *, downloads_dir: str = "downloads", auto_download_files: bool = True,
+                 *, downloads_dir: str = "downloads",
                  invite_decision: Callable[[dict], str | None] | None = None,
                  profile_dir: Path | None = None) -> None:
         """Cả hai: tạo danh tính, registry và trạng thái kết nối."""
@@ -62,7 +62,7 @@ class ChatApp:
         self.file_manager = FileTransferManager(self.peer_id, "0.0.0.0", downloads_dir)
         self.file_manager.server.on_transfer_error = self._on_file_server_error
         self.file_manager.server.on_upload_event = self._on_upload_event
-        self._auto_download_files = auto_download_files
+        self._file_offers: dict[tuple[str, str], dict] = {}
         self._active_group_id: str | None = None
         self._group_unread_counts: dict[str, int] = {}
         self._group_history_archive: dict[str, dict] = {}
@@ -129,6 +129,7 @@ class ChatApp:
             senders = list(self._senders.values())
             connections = list(self._connections)
             workers = list(self._threads)
+            self._file_offers.clear()
             self._sessions.clear()
             self._senders.clear()
             self._active_session = None
@@ -545,9 +546,9 @@ class ChatApp:
         elif message["type"] == TYPE_FILE_ANNOUNCE:
             metadata = dict(message["file_metadata"], sender_ip=session.conn.getpeername()[0])
             sender_name = self._peer_name(session.peer_id)
-            if self.chat_manager.record_private_file(session.peer_id, metadata, sender_name):
-                unread = self.chat_manager.get_unread_count(session.peer_id)
-                self._offer_file(metadata, sender_name, unread)
+            self.chat_manager.record_private_file(session.peer_id, metadata, sender_name)
+            unread = self.chat_manager.get_unread_count(session.peer_id)
+            self._offer_file(metadata, sender_name, unread)
         elif message["type"] == TYPE_CHAT:
             record = self.chat_manager.on_message_received(
                 message,
@@ -623,19 +624,48 @@ class ChatApp:
             self._file_event("FILE_ERROR", f"[FILE LỖI] {Path(path).name}: {exc}",
                              conversation=conversation)
 
-    def set_auto_download_files(self, enabled: bool) -> None:
-        """Cả hai: chọn tải tự động hoặc chờ người dùng yêu cầu tải."""
+    def _offer_file(self, metadata: dict, source: str, unread: int, *, silent: bool = False) -> None:
+        """Cả hai: lưu metadata và thông báo chờ người dùng chọn tải."""
+        key = (metadata["sender_id"], metadata["transfer_id"])
         with self._connections_lock:
-            self._auto_download_files = bool(enabled)
+            if self._stop.is_set():
+                return
+            previous = self._file_offers.get(key)
+            if previous is not None:
+                if silent:
+                    return
+                old = previous["metadata"]
+                if any(old[field] != metadata[field] for field in ("file_name", "file_size", "sha256")):
+                    raise ValueError("ID tệp đã được dùng cho nội dung khác")
+                if old == metadata:
+                    return
+            self._file_offers[key] = {"metadata": dict(metadata), "source": source, "unread": unread}
+            if previous is not None:
+                self.ui_queue.put({"event": "FILE_OFFER_UPDATED", "metadata": dict(metadata), "source": source})
+                return
+            badge = f" (Chưa đọc: {unread})" if unread else ""
+            details = {"event": "FILE_OFFER", "metadata": dict(metadata), "source": source, "silent": silent}
+            if not silent:
+                details["text"] = (
+                    f"[FILE] {source} chia sẻ {metadata['file_name']} "
+                    f"({format_bytes(metadata['file_size'])}){badge}. "
+                    f"Dùng /download {key[0]} {key[1]} để tải."
+                )
+            self.ui_queue.put(details)
 
-    def _offer_file(self, metadata: dict, source: str, unread: int) -> None:
+    def get_file_offers(self) -> list[dict]:
+        """Cả hai: lấy bản sao các tệp được chia sẻ trong phiên chạy."""
         with self._connections_lock:
-            auto_download = self._auto_download_files
-        if auto_download:
-            self.download_file(metadata, source, unread)
-        else:
-            self._file_event("FILE_OFFER", f"{source} chia sẻ {metadata['file_name']}",
-                             metadata=dict(metadata), source=source)
+            return [dict(offer, metadata=dict(offer["metadata"]))
+                    for offer in self._file_offers.values()]
+
+    def download_offered_file(self, sender_id: str, transfer_id: str) -> None:
+        """Client: tải hoặc thử lại tệp đã nhận theo đúng người gửi và ID."""
+        with self._connections_lock:
+            offer = self._file_offers.get((sender_id, transfer_id))
+        if offer is None:
+            raise ValueError("Không tìm thấy tệp nhận được; dùng /files để xem danh sách")
+        self.download_file(dict(offer["metadata"]), offer["source"], offer["unread"], retry=True)
 
     def download_file(self, metadata: dict, source: str, unread: int = 0, *, retry: bool = False) -> None:
         """Khởi động lượt tải và chuyển trạng thái về Event Queue."""
@@ -854,6 +884,10 @@ class ChatApp:
             self.ui_queue.put({"event": "TYPING" if event == "typing" else "MESSAGE_READ",
                                "conversation": ("group", room.group_id), **detail})
             return
+        if event == "file_updated":
+            sender = self._peer_name(detail["sender_id"])
+            self._offer_file(detail["file_metadata"], f"{sender} trong nhóm {room.name}", 0)
+            return
         if event == "tx":
             self._send_event("group", room.group_id, **detail)
             return
@@ -878,6 +912,11 @@ class ChatApp:
         elif event == "invited":
             self._print(f"[GROUP] Đã tham gia {room.name} ({room.group_id}); dùng /group open {room.group_id}")
         elif event == "history_synced" and detail is not None:
+            for record in room.snapshot()["history"]:
+                metadata = record.get("file_metadata")
+                if metadata and metadata["sender_id"] != self.peer_id:
+                    sender = self._peer_name(metadata["sender_id"])
+                    self._offer_file(metadata, f"{sender} trong nhóm {room.name}", 0, silent=True)
             self._print(f"[GROUP] Đã đồng bộ {detail['count']} tin lịch sử của {room.name}")
             if self.get_active_group() == room.group_id:
                 self._print_group_history(room.snapshot()["history"])
@@ -998,7 +1037,7 @@ def _run_console(app: ChatApp, read_line) -> None:
         app.start()
         emit(f"[UDP] Broadcast {app.discovery.broadcast_ip}:{app.discovery.udp_port}")
         emit(f"Đang chạy: {app.name}, TCP {app.port}, ID {app.peer_id}")
-        emit("Lệnh: /list, /chat <peer_id>, /sendfile <path>, /group, /back, /leave, /history, /status, /help, /quit")
+        emit("Lệnh: /list, /chat <peer_id>, /sendfile <path>, /files, /download <sender_id> <transfer_id>, /group, /back, /leave, /history, /status, /help, /quit")
         while True:
             line = read_line("> ").strip()
             if not line:
@@ -1020,6 +1059,20 @@ def _run_console(app: ChatApp, read_line) -> None:
                     app.select_peer(target)
                 elif line == "/sendfile" or line.startswith("/sendfile "):
                     app.share_file(_file_path(line[len("/sendfile"):]))
+                elif line == "/files":
+                    offers = app.get_file_offers()
+                    for offer in offers:
+                        meta = offer["metadata"]
+                        emit(f"{offer['source']} · {meta['file_name']} "
+                             f"({format_bytes(meta['file_size'])}) · "
+                             f"/download {meta['sender_id']} {meta['transfer_id']}")
+                    if not offers:
+                        emit("Chưa có tệp nhận được trong phiên này")
+                elif line == "/download" or line.startswith("/download "):
+                    parts = line.split()
+                    if len(parts) != 3:
+                        raise ValueError("Dùng /download <sender_id> <transfer_id>; xem ID bằng /files")
+                    app.download_offered_file(parts[1], parts[2])
                 elif line == "/group" or line.startswith("/group "):
                     file_parts = line.split(maxsplit=2)
                     if file_parts[1:2] == ["sendfile"]:
@@ -1101,6 +1154,7 @@ def _run_console(app: ChatApp, read_line) -> None:
                     app.discovery.set_status(line[8:].strip())
                 elif line == "/help":
                     emit("/list, /chat <peer_id>, /sendfile <path>, /back, /leave [peer_id], /history [peer_id], "
+                          "/files, /download <sender_id> <transfer_id> (tải hoặc thử lại tệp nhận), "
                           "/status <online|away>, /group (xem lệnh nhóm), /quit")
                 elif line.startswith("/"):
                     emit("Lệnh không hợp lệ; dùng /help")

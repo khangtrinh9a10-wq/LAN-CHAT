@@ -45,6 +45,38 @@ class GroupHistoryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_tcp_message(frame)
 
+    def test_file_metadata_validation_and_legacy_history(self):
+        from protocol import TYPE_GROUP_FILE_ANNOUNCE
+        from test_file_chat_integration import metadata
+        meta = metadata("host", group_id="room")
+        record = {"type": TYPE_GROUP_FILE_ANNOUNCE, "group_id": "room", "sender_id": "host",
+                  "transfer_id": meta["transfer_id"], "timestamp": 1, "content": "File",
+                  "file_metadata": meta}
+        self.assertEqual(validate_group_history([record], "room"), [record])
+        legacy = dict(record)
+        legacy.pop("file_metadata")
+        self.assertEqual(validate_group_history([legacy], "room"), [legacy])
+        for field, value in (("transfer_id", "other"), ("sender_id", "other"),
+                             ("group_id", "other"), ("file_name", "../unsafe.txt")):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                validate_group_history([dict(record, file_metadata=dict(meta, **{field: value}))], "room")
+
+    def test_history_merge_enriches_legacy_without_replacing_live_endpoint(self):
+        from protocol import TYPE_GROUP_FILE_ANNOUNCE
+        from test_file_chat_integration import metadata
+        manager = GroupChatManager("member", PeerRegistry(), lambda *args: None)
+        room = GroupRoom("room", "Group", "host", "member")
+        record = {"type": TYPE_GROUP_FILE_ANNOUNCE, "group_id": "room", "sender_id": "host",
+                  "transfer_id": "sample", "timestamp": 1, "content": "File"}
+        room.history = [record]
+        old = dict(record, file_metadata=metadata("host", port=1111, group_id="room"))
+        manager._merge_history(room, [old])
+        self.assertEqual(len(room.history), 1)
+        live = dict(old, file_metadata=metadata("host", port=2222, group_id="room"))
+        manager._record(room, live)
+        manager._merge_history(room, [old])
+        self.assertEqual(room.history[0]["file_metadata"]["sender_port"], 2222)
+
     def test_history_identity_and_commits_after_a_valid_final_chunk(self):
         manager = GroupChatManager("member", PeerRegistry(), lambda *args: None)
         room = GroupRoom("room", "Nhóm", "host", "member")

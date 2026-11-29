@@ -533,11 +533,20 @@ class GroupChatManager:
                 metadata = message["file_metadata"]
                 key = (message["sender_id"], metadata["transfer_id"])
                 if key in room.seen_files:
+                    for record in room.history:
+                        if (record.get("sender_id"), record.get("transfer_id")) == key:
+                            previous = record.get("file_metadata")
+                            if previous and any(previous[field] != metadata[field]
+                                                for field in ("file_name", "file_size", "sha256")):
+                                raise ValueError("ID tệp đã được dùng cho nội dung khác")
+                            record["file_metadata"] = dict(metadata)
+                            break
                     return False
                 room.seen_files.add(key)
                 room.history.append({"type": TYPE_GROUP_FILE_ANNOUNCE, "group_id": room.group_id,
                                      "sender_id": key[0], "transfer_id": key[1],
-                                     "content": describe_file(metadata), "timestamp": timestamp})
+                                     "content": describe_file(metadata), "timestamp": timestamp,
+                                     "file_metadata": dict(metadata)})
                 return True
             if message["msg_id"] in room.seen_ids:
                 return False
@@ -561,6 +570,11 @@ class GroupChatManager:
                 if record["type"] == TYPE_GROUP_FILE_ANNOUNCE:
                     key = (record["sender_id"], record["transfer_id"])
                     if key in seen_files:
+                        # Bổ sung metadata cho bản ghi cũ, giữ endpoint đã nhận trực tiếp.
+                        previous = next(row for row in records
+                                        if (row.get("sender_id"), row.get("transfer_id")) == key)
+                        if "file_metadata" not in previous and "file_metadata" in record:
+                            previous["file_metadata"] = dict(record["file_metadata"])
                         continue
                     seen_files.add(key)
                 else:
@@ -672,6 +686,8 @@ class GroupChatManager:
                 recorded = self._record(room, message)
             if recorded:
                 self._notify("file" if is_file else "message", room, message)
+            elif is_file:
+                self._notify("file_updated", room, message)
         elif kind in (TYPE_GROUP_TYPING, TYPE_GROUP_READ_RECEIPT):
             if not link.ux_enabled:
                 raise ValueError("Link nhóm chưa thỏa thuận tính năng UX")

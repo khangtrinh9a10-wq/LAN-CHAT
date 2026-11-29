@@ -56,6 +56,18 @@ class FileProtocolTests(unittest.TestCase):
             self.assertEqual(calls[1].args, ("C:\\My Files\\b.txt",))
             self.assertTrue(calls[1].kwargs["group"])
 
+    def test_cli_lists_and_downloads_only_on_request(self):
+        with patch("app.ChatApp") as chat_app:
+            app = chat_app.return_value
+            app.get_file_offers.return_value = [{"metadata": metadata("sender"), "source": "Peer"}]
+            lines = iter(["/files", "/download", "/download sender sample extra",
+                          "/download sender sample", "/help", "/quit"])
+            _run_console(app, lambda _: next(lines))
+            app.get_file_offers.assert_called_once_with()
+            app.download_offered_file.assert_called_once_with("sender", "sample")
+            output = " ".join(call.args[0] for call in app._print.call_args_list)
+            self.assertIn("/download sender sample", output)
+
     @unittest.skipUnless(find_spec("prompt_toolkit"), "Cài requirements.txt để kiểm thử prompt")
     def test_file_progress_keeps_unsent_prompt_text(self):
         from prompt_toolkit import PromptSession
@@ -128,12 +140,138 @@ class FileChatIntegrationTests(unittest.TestCase):
         wait_until(lambda: sum(item["event"] == kind for item in self.events(node)) >= count,
                    timeout=6)
 
+    def download_offers(self, node, count=1):
+        self.wait_event(node, "FILE_OFFER", count)
+        for offer in node.get_file_offers():
+            meta = offer["metadata"]
+            node.download_offered_file(meta["sender_id"], meta["transfer_id"])
+
     def write_source(self, directory, content):
         folder = self.root / directory
         folder.mkdir()
         path = folder / "tài liệu.txt"
         path.write_bytes(content)
         return str(path)
+
+    def test_private_and_group_refresh_endpoint_without_duplicate_history(self):
+        from protocol import build_chat_message
+        self.a.select_peer(self.b.peer_id)
+        group = self.a.create_group("Refresh", [self.b.peer_id, self.c.peer_id])
+        wait_until(lambda: all(room and len(room.snapshot()["members"]) == 3
+                               for room in (n.group_manager.get_room(group) for n in self.nodes)))
+        for scope in (None, group):
+            path = self.write_source("refresh-group" if scope else "refresh-private", b"endpoint refresh")
+            valid = self.a.file_manager.prepare_file_announcement(path, scope, sender_ip="127.0.0.1")
+            meta = valid["file_metadata"]
+            old = dict(valid, file_metadata=dict(meta, sender_port=1))
+            if scope:
+                self.a.group_manager.send_file_announcement(old)
+            else:
+                self.a._sessions[self.b.peer_id].send(old)
+            wait_until(lambda: any(o["metadata"]["transfer_id"] == meta["transfer_id"]
+                                   for o in self.b.get_file_offers()))
+            self.b.download_offered_file(meta["sender_id"], meta["transfer_id"])
+            wait_until(lambda: any(e["event"] == "FILE_ERROR" and
+                                   e.get("metadata", {}).get("transfer_id") == meta["transfer_id"]
+                                   for e in self.events(self.b)), timeout=6)
+            before = self.b.get_group_unread_count(group) if scope else self.b.chat_manager.get_unread_count(self.a.peer_id)
+            if scope:
+                self.a.group_manager.send_file_announcement(valid)
+            else:
+                self.a._sessions[self.b.peer_id].send(valid)
+            wait_until(lambda: any(o["metadata"]["transfer_id"] == meta["transfer_id"] and
+                                   o["metadata"]["sender_port"] == meta["sender_port"]
+                                   for o in self.b.get_file_offers()))
+            after = self.b.get_group_unread_count(group) if scope else self.b.chat_manager.get_unread_count(self.a.peer_id)
+            self.assertEqual(after, before)
+            history = self.b.get_group_history(group)[1] if scope else self.b.chat_manager.get_history(self.a.peer_id)
+            self.assertEqual(sum(r.get("transfer_id") == meta["transfer_id"] for r in history), 1)
+            self.b.download_offered_file(meta["sender_id"], meta["transfer_id"])
+            wait_until(lambda: any(e["event"] == "FILE_COMPLETE" and
+                                   e["metadata"]["transfer_id"] == meta["transfer_id"]
+                                   for e in self.events(self.b)))
+            self.assertEqual(sum(e["event"] == "FILE_OFFER" and e["metadata"]["transfer_id"] == meta["transfer_id"]
+                                 for e in self.events(self.b)), 1)
+
+    def test_late_member_downloads_history_file_without_unread_or_auto_download(self):
+        self.c.group_manager.invite_decision = lambda _: "declined"
+        group = self.a.create_group("History file", [self.b.peer_id, self.c.peer_id])
+        wait_until(lambda: len(self.a.group_manager.get_room(group).snapshot()["members"]) == 2)
+        source = self.write_source("late-file", b"file before joining")
+        self.a.share_file(source, group=True).join(5)
+        self.wait_event(self.b, "FILE_OFFER")
+        self.c.group_manager.invite_decision = None
+        self.a.group_manager.invite_peers(group, [self.c.peer_id])
+        self.wait_event(self.c, "FILE_OFFER")
+        offer = self.c.get_file_offers()[0]
+        event = next(e for e in self.events(self.c) if e["event"] == "FILE_OFFER")
+        self.assertTrue(event["silent"])
+        self.assertNotIn("text", event)
+        self.assertEqual(self.c.get_group_unread_count(group), 0)
+        self.assertEqual(self.c.file_manager._active_downloads, {})
+        self.assertEqual(list(Path(self.c.file_manager.downloads_dir).glob("*")), [])
+        meta = offer["metadata"]
+        self.c.download_offered_file(meta["sender_id"], meta["transfer_id"])
+        self.wait_event(self.c, "FILE_COMPLETE")
+        complete = next(e for e in self.events(self.c) if e["event"] == "FILE_COMPLETE")
+        self.assertEqual(Path(complete["path"]).read_bytes(), b"file before joining")
+
+    def test_concurrent_offers_and_download_requests_do_not_duplicate(self):
+        meta = metadata(self.a.peer_id)
+        workers = [threading.Thread(target=self.b._offer_file, args=(meta, "An", 1))
+                   for _ in range(10)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(3)
+            self.assertFalse(worker.is_alive())
+        self.assertEqual(len(self.b.get_file_offers()), 1)
+        self.assertEqual(sum(e["event"] == "FILE_OFFER" for e in self.events(self.b)), 1)
+        with patch.object(self.b.file_manager, "fetch_file") as fetch:
+            workers = [threading.Thread(target=self.b.download_offered_file,
+                                        args=(meta["sender_id"], meta["transfer_id"]))
+                       for _ in range(10)]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join(3)
+                self.assertFalse(worker.is_alive())
+            fetch.assert_called_once()
+        self.b._offer_file(metadata(self.c.peer_id), "Chi", 1)
+        self.assertEqual(len(self.b.get_file_offers()), 2)
+
+    def test_private_and_group_wait_for_explicit_download(self):
+        private_path = self.write_source("manual-private", b"private data")
+        group_path = self.write_source("manual-group", b"group data")
+        self.a.select_peer(self.b.peer_id)
+        self.a.share_file(private_path).join(5)
+        self.wait_event(self.b, "FILE_OFFER")
+        group_id = self.a.create_group("Manual", [self.b.peer_id, self.c.peer_id])
+        wait_until(lambda: all(room and len(room.snapshot()["members"]) == 3
+                               for room in (node.group_manager.get_room(group_id) for node in self.nodes)))
+        self.a.share_file(group_path, group=True).join(5)
+        self.wait_event(self.b, "FILE_OFFER", 2)
+        self.wait_event(self.c, "FILE_OFFER")
+        for node in (self.b, self.c):
+            self.assertEqual(node.file_manager._active_downloads, {})
+            self.assertEqual(list(Path(node.file_manager.downloads_dir).glob("*")), [])
+            self.assertFalse(any(e["event"] in ("FILE_RECEIVED", "FILE_COMPLETE")
+                                 for e in self.events(node)))
+        # Tải từ danh sách vẫn đúng khi đã đổi hội thoại.
+        self.b.back_group()
+        offers = self.b.get_file_offers()
+        offers[0]["metadata"]["file_name"] = "changed.txt"
+        self.assertNotEqual(self.b.get_file_offers()[0]["metadata"]["file_name"], "changed.txt")
+        with self.assertRaises(ValueError):
+            self.b.download_offered_file("unknown", "unknown")
+        self.download_offers(self.b, 2)
+        self.wait_event(self.b, "FILE_COMPLETE", 2)
+        self.assertEqual(Counter(p.read_bytes() for p in Path(self.b.file_manager.downloads_dir).glob("*")),
+                         Counter((b"private data", b"group data")))
+        self.assertEqual(list(Path(self.c.file_manager.downloads_dir).glob("*")), [])
+        self.a.send_group_chat("Vẫn chat khi thành viên chưa tải")
+        wait_until(lambda: any(m.get("content") == "Vẫn chat khi thành viên chưa tải"
+                               for m in self.c.get_group_history(group_id)[1]))
 
     def test_private_and_group_keep_chatting_during_two_downloads(self):
         private = b"private" * (FILE_CHUNK_SIZE // 2)
@@ -166,6 +304,8 @@ class FileChatIntegrationTests(unittest.TestCase):
             self.b.open_group(group_id)
             second = self.b.share_file(group_path, group=True)
             try:
+                self.download_offers(self.c, 2)
+                self.download_offers(self.a)
                 waiting.wait()
                 self.a.send_group_chat("Tin nhóm trong lúc tải")
                 self.b.select_peer(self.c.peer_id)
@@ -224,6 +364,7 @@ class FileChatIntegrationTests(unittest.TestCase):
         session = self.a._sessions[self.b.peer_id]
         session.send(message)
         session.send(message)
+        self.download_offers(self.b)
         self.wait_event(self.b, "FILE_ERROR")
         self.a.send_chat("Chat còn hoạt động")
         wait_until(lambda: any(record["content"] == "Chat còn hoạt động"
@@ -253,6 +394,7 @@ class FileChatIntegrationTests(unittest.TestCase):
             with patch.object(server, "_handle_client", side_effect=stall):
                 source = self.write_source("stalled", b"x" * 10)
                 self.a.share_file(source).join(5)
+                self.download_offers(self.b)
                 self.assertTrue(started.wait(5))
                 self.wait_event(self.b, "FILE_PROGRESS")
                 self.b.stop()

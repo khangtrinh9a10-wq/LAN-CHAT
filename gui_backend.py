@@ -38,7 +38,7 @@ class GuiBackend(QObject):
     def __init__(self, name: str, port: int, broadcast: str, downloads_dir: str, *, profile_dir=None) -> None:
         super().__init__()
         self.chat = ChatApp(name, port, broadcast, downloads_dir=downloads_dir,
-                            auto_download_files=False, invite_decision=self._decide_invite,
+                            invite_decision=self._decide_invite,
                             profile_dir=profile_dir)
         self._commands = ThreadPoolExecutor(max_workers=1, thread_name_prefix="GUI-command")
         self._reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="GUI-snapshot")

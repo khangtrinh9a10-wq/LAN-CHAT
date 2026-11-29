@@ -71,6 +71,7 @@ class UXNetworkTests(unittest.TestCase):
     events = staticmethod(integration.FileChatIntegrationTests.events)
     wait_event = integration.FileChatIntegrationTests.wait_event
     write_source = integration.FileChatIntegrationTests.write_source
+    download_offers = integration.FileChatIntegrationTests.download_offers
 
     def test_private_typing_and_explicit_read_ack_do_not_change_unread(self):
         self.a.select_peer(self.b.peer_id)
@@ -122,6 +123,7 @@ class UXNetworkTests(unittest.TestCase):
 
         with patch.object(server, "_handle_client", side_effect=interrupted):
             self.a.share_file(source).join(5)
+            self.download_offers(self.b)
             self.wait_event(self.b, "FILE_ERROR")
         partial = next(Path(self.b.file_manager.downloads_dir).glob("*.part"))
         received = partial.stat().st_size
